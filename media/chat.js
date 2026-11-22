@@ -13,6 +13,7 @@
     file: svg('<path d="M4 1.5h5l3.5 3.5v9a.5.5 0 0 1-.5.5H4a.5.5 0 0 1-.5-.5V2a.5.5 0 0 1 .5-.5z"/><path d="M9 1.5V5h3.5"/>'),
     sel: svg('<path d="M2.5 4h11M2.5 8h7M2.5 12h9"/>'),
     close: svg('<path d="M4.5 4.5l7 7M11.5 4.5l-7 7"/>'),
+    handoff: svg('<path d="M2.5 5.5h9M9 3l2.5 2.5L9 8M13.5 10.5h-9M7 8l-2.5 2.5L7 13"/>'),
     shield: svg('<path d="M8 1.5l5.5 2v4c0 3.3-2.3 5.9-5.5 7-3.2-1.1-5.5-3.7-5.5-7v-4z"/>'),
   };
 
@@ -32,6 +33,7 @@
         <div class="bar">
           <button class="icon-btn" data-act="attachFile" title="Attach the open file" aria-label="Attach the open file">${I.file}</button>
           <button class="icon-btn" data-act="attachSel" title="Attach the selected lines" aria-label="Attach the selected lines">${I.sel}</button>
+          <button class="icon-btn" data-act="handoff" title="Hand off to another account with a short summary" aria-label="Hand off to another account">${I.handoff}</button>
           <select id="model" class="pick" title="Model" aria-label="Model"><option value="default">Default model</option></select>
           <select id="mode" class="pick" title="Choose whether Claude asks before editing files" aria-label="Permission mode">
             <option value="default">Ask before edits</option>
@@ -394,6 +396,7 @@
     if (act.dataset.act === 'go') return ui.busy && !input.value.trim() ? send('stop') : submit();
     if (act.dataset.act === 'attachFile') return send('attach', { what: 'file' });
     if (act.dataset.act === 'attachSel') return send('attach', { what: 'selection' });
+    if (act.dataset.act === 'handoff') return send('handoff');
     return undefined;
   });
 

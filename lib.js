@@ -50,18 +50,65 @@ function parseStatus(stdout) {
   }
 }
 
-/** Asks the Claude CLI which account a config folder is signed in to. Never reads credential files itself. */
-function readStatus(dir, claudePath = 'claude', timeoutMs = 20000) {
+/**
+ * Who a login folder is signed in as, without running Claude: the account details Claude keeps in .claude.json,
+ * and whether a credentials file exists (only its existence is checked, it is never opened). Used when the
+ * Claude command is slow or fails, so a busy computer never makes every account look logged out.
+ * Returns null when the folder has nothing recorded yet.
+ */
+function statusFromFiles(dir) {
+  try {
+    const j = JSON.parse(fs.readFileSync(claudeJsonPath(dir), 'utf8'));
+    const o = j && j.oauthAccount;
+    if (!o || !o.emailAddress) return null;
+    const home = dir || path.join(os.homedir(), '.claude');
+    const signedIn = fs.existsSync(path.join(home, '.credentials.json'));
+    return { loggedIn: signedIn, email: o.emailAddress || '', orgName: o.organizationName || '', plan: '', configDirectory: dir || '', fromFiles: true };
+  } catch {
+    return null;
+  }
+}
+
+// At most two sign-in checks run at once: six together made each one take 30 seconds on a busy computer.
+let checksRunning = 0;
+const checksWaiting = [];
+function limited(task) {
+  return new Promise((resolve) => {
+    const run = () => {
+      checksRunning += 1;
+      task().then(resolve, resolve).then(() => {
+        checksRunning -= 1;
+        const next = checksWaiting.shift();
+        if (next) next();
+      });
+    };
+    if (checksRunning < 2) run();
+    else checksWaiting.push(run);
+  });
+}
+
+/**
+ * Asks the Claude CLI which account a config folder is signed in to. A slow or failing answer falls back to
+ * the recorded details (statusFromFiles); "not found" is only reported when the command itself does not exist.
+ */
+function readStatus(dir, claudePath = 'claude', timeoutMs = 60000) {
   const env = { ...process.env };
   delete env[ENV_KEY];
   if (dir) env[ENV_KEY] = dir;
-  return new Promise((resolve) => {
-    execFile(claudePath, ['auth', 'status'], { env, timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
-      const parsed = parseStatus(String(stdout || ''));
-      if (parsed) return resolve(parsed);
-      resolve({ loggedIn: false, email: '', orgName: '', plan: '', error: err ? err.message : 'no status output' });
-    });
-  });
+  return limited(
+    () =>
+      new Promise((resolve) => {
+        execFile(claudePath, ['auth', 'status'], { env, timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+          const parsed = parseStatus(String(stdout || ''));
+          if (parsed) return resolve(parsed);
+          if (err && err.code !== 'ENOENT') {
+            const fallback = statusFromFiles(dir);
+            if (fallback) return resolve(fallback);
+          }
+          resolve({ loggedIn: false, email: '', orgName: '', plan: '', error: err ? err.message : 'no status output' });
+        });
+      })
+  );
 }
 
 /** One-line summary shown next to an account, e.g. "abhishek@x.com · Team". */
@@ -155,6 +202,17 @@ async function readAccountId(dir) {
   try {
     const j = JSON.parse(await fs.promises.readFile(claudeJsonPath(dir), 'utf8'));
     const id = j && j.oauthAccount && j.oauthAccount.accountUuid;
+    return typeof id === 'string' ? id.toLowerCase() : '';
+  } catch {
+    return '';
+  }
+}
+
+/** The organization an account belongs to (Claude ties its saved thinking to it), or '' when unknown. */
+async function readOrgId(dir) {
+  try {
+    const j = JSON.parse(await fs.promises.readFile(claudeJsonPath(dir), 'utf8'));
+    const id = j && j.oauthAccount && j.oauthAccount.organizationUuid;
     return typeof id === 'string' ? id.toLowerCase() : '';
   } catch {
     return '';
@@ -525,6 +583,8 @@ module.exports = {
   terminalEnvWithDir,
   parseStatus,
   readStatus,
+  statusFromFiles,
+  limited,
   describe,
   claudeJsonPath,
   projectsPath,
@@ -536,6 +596,7 @@ module.exports = {
   aggregate,
   readModelUsage,
   readReplyRecords,
+  readOrgId,
   encodeProjectPath,
   sameKey,
   readSessionMeta,

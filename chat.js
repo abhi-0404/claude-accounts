@@ -4,16 +4,18 @@ const vscode = require('vscode');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const { spawn } = require('child_process');
+const { spawn, execFile } = require('child_process');
 const lib = require('./lib');
 const stream = require('./stream');
+const handoff = require('./handoff');
 
 const VIEW_TYPE = 'claudeAccounts.chat';
 const STOP_GRACE_MS = 3000; // after Stop, how long the CLI gets before it is ended
 const MODEL_KEY = 'chatModel';
 const MODE_KEY = 'chatMode';
 
-let host; // { ctx, log, claudeCommand, activeAccount, onUsage, onChatChanged }
+let host; // { ctx, log, claudeCommand, activeAccount, candidates, onUsage, onChatChanged }
+let lastTab = null; // the chat tab used last, for the Hand Off command
 const tabs = new Set();
 let lastEditor;
 
@@ -36,19 +38,22 @@ const isOpen = (sessionId) => Boolean(findTab(sessionId));
  * Opens a chat in a tab: an old one (session, with its folder) or a new one (no session).
  * A chat already open is brought to the front instead of opening twice.
  */
-function open({ session, cwd, account } = {}) {
+function open({ session, cwd, account, firstMessage, handNote } = {}) {
   const existing = session && findTab(session.id);
   if (existing) {
     existing.panel.reveal();
     return existing;
   }
-  const tab = new ChatTab({ session, cwd, account });
+  const tab = new ChatTab({ session, cwd, account, firstMessage, handNote });
   tabs.add(tab);
+  lastTab = tab;
   return tab;
 }
 
 class ChatTab {
-  constructor({ session, cwd, account }) {
+  constructor({ session, cwd, account, firstMessage, handNote }) {
+    this.firstMessage = firstMessage || ""; // sent as the first message once the tab is ready (a hand-off)
+    this.handNote = handNote || "";
     // A chat kept in another account's history stays on that account; others follow the account in use.
     this.pinned = account || null;
     this.sessionId = session ? session.id : '';
@@ -77,6 +82,9 @@ class ChatTab {
     this.panel.webview.html = html(this.panel.webview, media);
     this.panel.webview.onDidReceiveMessage((m) => this.onMessage(m).catch((e) => this.error(e.message)));
     this.panel.onDidDispose(() => this.dispose());
+    this.panel.onDidChangeViewState((e) => {
+      if (e.webviewPanel.active) lastTab = this;
+    });
   }
 
   post(msg) {
@@ -132,8 +140,19 @@ class ChatTab {
 
   async onMessage(m) {
     switch (m.type) {
-      case 'ready':
-        return this.setup();
+      case 'ready': {
+        this.setup();
+        if (this.firstMessage) {
+          const text = this.firstMessage;
+          this.firstMessage = '';
+          if (this.handNote) this.post({ type: 'event', ev: { t: 'note', text: this.handNote } });
+          this.post({ type: 'event', ev: { t: 'user', text } });
+          this.send(text, []);
+        }
+        return undefined;
+      }
+      case 'handoff':
+        return this.handOff();
       case 'send':
         return this.send(String(m.text || ''), m.attachments || []);
       case 'stop':
@@ -160,6 +179,76 @@ class ChatTab {
       default:
         return undefined;
     }
+  }
+
+  /**
+   * Hands this chat to another account without moving its history: this account writes a short summary
+   * (cheapest model, a forked copy, tools off, nothing saved), and a new chat on the other account starts
+   * from it. See handoff.js for why the full chat cannot move cheaply.
+   */
+  async handOff() {
+    if (!this.sessionId) return vscode.window.showInformationMessage('Send a message first. There is nothing to hand off yet.');
+    if (this.busy) return vscode.window.showInformationMessage('Wait for the reply to finish, then hand off.');
+    const here = this.account();
+    const list = handoff.rank(host.candidates(), here ? lib.normalizeDir(here.configDir) : '');
+    if (!list.length) return vscode.window.showInformationMessage('No other signed-in account has limit left to hand this chat to.');
+    const when = (iso) => (iso ? new Date(iso).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' }) : 'unknown');
+    const pick = await vscode.window.showQuickPick(
+      list.map((a, i) => ({
+        label: `$(account) ${a.label}`,
+        description: i === 0 ? 'Suggested' : '',
+        detail: `${a.left}% of the week left, resets ${when(a.weeklyResetsAt)}`,
+        target: a,
+      })),
+      { placeHolder: 'Hand this chat to which account? It gets a short summary, not the whole chat.' }
+    );
+    if (!pick) return undefined;
+    const target = pick.target;
+    const summary = await vscode.window.withProgress(
+      { location: vscode.ProgressLocation.Notification, title: `Summarising this chat for ${target.label}` },
+      () => this.summarise(here)
+    );
+    if (summary.error) return vscode.window.showWarningMessage(`Could not hand off: ${summary.error}`);
+    const key = lib.encodeProjectPath(this.cwd);
+    const file = path.join(host.ctx.globalStorageUri.fsPath, 'handoffs', handoff.fileName(key));
+    try {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      fs.writeFileSync(file, handoff.fileText(summary.text, { from: here && here.label, to: target.label, title: this.title }));
+    } catch (e) {
+      host.log.warn(`hand-off: summary not saved: ${e.message}`);
+    }
+    open({
+      cwd: this.cwd,
+      account: target.account,
+      firstMessage: handoff.startMessage(summary.text, { from: here && here.label, title: this.title, folder: this.cwd }),
+      handNote: `Handed over from ${here ? here.label : 'another account'} with a short summary of "${this.title}".`,
+    });
+    host.log.info(`hand-off: "${this.title}" from ${here ? here.label : '?'} to ${target.label}`);
+    const open2 = await vscode.window.showInformationMessage(`Handed over to ${target.label}. The summary is saved in case you want to read or edit it.`, 'Open Summary');
+    if (open2 && fs.existsSync(file)) await vscode.window.showTextDocument(vscode.Uri.file(file), { preview: true });
+    return undefined;
+  }
+
+  /** Runs the summary with the account that knows this chat; a bigger model only if the cheap one cannot take the chat. */
+  async summarise(account) {
+    const models = [host.handoffModel(), this.model && this.model !== 'default' ? this.model : 'sonnet'].filter((m, i, all) => m && all.indexOf(m) === i);
+    let last = { error: 'Claude could not summarise this chat.' };
+    for (const model of models) {
+      const env = { ...process.env };
+      delete env[lib.ENV_KEY];
+      delete env.CLAUDECODE;
+      if (account && account.configDir) env[lib.ENV_KEY] = account.configDir;
+      try {
+        const run = host.runClaude || runClaude;
+        const out = await run(handoff.summaryArgs({ sessionId: this.sessionId, model }), { cwd: this.cwd, env });
+        last = handoff.parseSummary(out);
+      } catch (e) {
+        last = { error: e.message };
+      }
+      if (last.text) return last;
+      host.log.warn(`hand-off: summary with ${model} failed: ${last.error}`);
+    }
+    return last;
   }
 
   /** The open file, or its selection, as a chip in the input box. */
@@ -395,4 +484,17 @@ function html(webview, media) {
 </html>`;
 }
 
-module.exports = { init, open, isOpen, VIEW_TYPE };
+/** Runs the claude command once and returns what it printed (the summary run). */
+function runClaude(args, { cwd, env }) {
+  return new Promise((resolve, reject) => {
+    execFile(host.claudeCommand(), args, { cwd, env, timeout: 240000, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => (err && !stdout ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout)));
+  });
+}
+
+/** The Hand Off command: hands over the chat tab used last. */
+function handOffActive() {
+  if (!lastTab || lastTab.disposed) return vscode.window.showInformationMessage('Open a chat tab first, then hand it off.');
+  return lastTab.handOff();
+}
+
+module.exports = { init, open, isOpen, handOffActive, VIEW_TYPE };

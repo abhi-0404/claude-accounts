@@ -603,6 +603,41 @@
    * earlier ones with the arrows or by dragging. A month draws the weekly limit as a saw-tooth: each
    * week's curve climbs, then starts again from 0 at the dotted reset line.
    */
+  /** Eases a folded table's height between 0 and its content; no redraw, so nothing jumps. */
+  function slideTable(box, head, open) {
+    const body = box.querySelector('.mt-body');
+    const inner = box.querySelector('.mt-inner');
+    head.setAttribute('aria-expanded', String(open));
+    body.toggleAttribute('inert', !open);
+    const full = inner.scrollHeight;
+    if (matchMedia('(prefers-reduced-motion: reduce)').matches) {
+      body.style.height = '';
+      box.classList.toggle('open', open);
+      return;
+    }
+    body.style.height = open ? '0px' : `${full}px`;
+    void body.offsetHeight; // start from there
+    box.classList.toggle('open', open);
+    body.style.height = open ? `${full}px` : '0px';
+    const done = () => {
+      body.removeEventListener('transitionend', onEnd);
+      clearTimeout(fallback);
+      body.style.height = ''; // open: back to auto, so later changes in size are fine
+    };
+    const onEnd = (e) => e.target === body && e.propertyName === 'height' && done();
+    body.addEventListener('transitionend', onEnd);
+    const fallback = setTimeout(done, 500);
+  }
+
+  /** A folded table that slides open and shut. Its state is remembered, so redraws leave it as it is. */
+  function disclosure(id, title, body) {
+    const open = Boolean(ui.tables && ui.tables[id]);
+    return `<div class="more-table ${open ? 'open' : ''}" data-table="${id}">
+      <button class="mt-head" data-act="toggleTable" data-table="${id}" aria-expanded="${open}">${I.chev}<span>${title}</span></button>
+      <div class="mt-body" ${open ? '' : 'inert'}><div class="mt-inner">${body}</div></div>
+    </div>`;
+  }
+
   function historyView(a, w) {
     const now = Date.now();
     const series = w.series || { slots: [], weekly: [] };
@@ -768,17 +803,17 @@
       days.set(d, row);
     }
     const rows = [...days.values()].sort((p, q) => q.day - p.day);
-    html += `<details class="more-table"><summary>By day</summary>${rows.length
+    html += disclosure('day', 'By day', `${rows.length
       ? `<table class="tbl"><thead><tr><th>Day</th><th title="5-hour sessions">Sessions</th><th title="Average use per session">Avg</th><th title="Weekly limit reached by the end of the day">Week</th></tr></thead><tbody>${rows
           .map((r) => `<tr><td>${esc(fmtDay(r.day))}</td><td>${r.n}</td><td>${Math.round(r.sum / r.n)}%</td><td>${r.week == null ? '-' : `${r.week}%`}</td></tr>`)
           .join('')}</tbody></table>`
-      : `<div class="muted small">No sessions this ${unit}.</div>`}</details>`;
+      : `<div class="muted small">No sessions this ${unit}.</div>`}`);
     const cyc = w.cycles || [];
-    html += `<details class="more-table"><summary>By week</summary>${cyc.length
+    html += disclosure('week', 'By week', `${cyc.length
       ? `<table class="tbl"><thead><tr><th>Week</th><th title="5-hour sessions">Sessions</th><th title="Average use per session">Avg</th><th title="Weekly limit reached">Reached</th></tr></thead><tbody>${cyc
           .map((c) => `<tr class="${c.current ? 'cur' : ''}"><td>${esc(fmtShortDate(c.start))} to ${esc(fmtShortDate(c.end))}${c.current ? ' (now)' : ''}</td><td>${c.sessions}</td><td>${c.avg == null ? '-' : `${c.avg}%`}</td><td>${c.reached == null ? '-' : `${c.reached}%`}</td></tr>`)
           .join('')}</tbody></table>`
-      : '<div class="muted small">No weeks recorded yet.</div>'}</details>`;
+      : '<div class="muted small">No weeks recorded yet.</div>'}`);
     return html;
   }
 
@@ -1414,6 +1449,15 @@ Output: ${num(r.output)} tokens`;
         ui.sortAccounts = ui.sortAccounts === 'manual' ? 'limit' : 'manual';
         save();
         return renderAccounts();
+      case 'toggleTable': {
+        const id = el.dataset.table;
+        ui.tables = { ...(ui.tables || {}), [id]: !(ui.tables && ui.tables[id]) };
+        save();
+        const box = el.closest('.more-table');
+        const open = ui.tables[id];
+        if (box) slideTable(box, el, open);
+        return undefined;
+      }
       case 'tlAll':
         ui.tlAll = !ui.tlAll;
         save();

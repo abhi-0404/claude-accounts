@@ -870,3 +870,14 @@ button.tl-box.armed:hover, button.tl-box.armed:focus-visible { background: var(-
 
 .sort-btn { color: var(--muted); }
 .sort-btn.on { color: var(--fg); }
+
+/* By day / By week: slide open and shut (height eased from script), chevron turns, no jump */
+.more-table { margin-top: 2px; }
+.mt-head { display: flex; align-items: center; gap: 6px; width: 100%; padding: 3px 0; font-size: 12px; color: var(--muted); text-align: left; }
+.mt-head:hover { color: var(--fg); }
+.mt-head svg { width: 12px; height: 12px; flex: none; transform: rotate(-90deg); transition: transform 0.2s cubic-bezier(0.2, 0.7, 0.2, 1); }
+.more-table.open > .mt-head svg { transform: none; }
+.mt-body { height: 0; overflow: hidden; opacity: 0; transition: height 0.26s cubic-bezier(0.2, 0.7, 0.2, 1), opacity 0.2s ease; }
+.more-table.open > .mt-body { height: auto; opacity: 1; }
+.mt-inner { padding-bottom: 4px; }
+@media (prefers-reduced-motion: reduce) { .mt-head svg, .mt-body { transition: none; } }

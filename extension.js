@@ -23,6 +23,9 @@ const USAGE_URL = 'https://claude.ai/settings/usage';
 const rating = require('./rating');
 const autostart = require('./autostart');
 const remind = require('./remind');
+const orgs = require('./orgs');
+const connectors = require('./connectors');
+const projectContext = require('./context');
 
 const statusCache = new Map(); // account key -> claude auth status
 const planCache = new Map(); // account key -> plan usage
@@ -31,6 +34,7 @@ const modelsCache = new Map(); // history key -> model usage
 const folderCache = new Map(); // lower-case history name -> folder on disk (null = not found)
 const liveInfo = new Map(); // account key -> { checking, checkedAt, error }
 const accountIds = new Map(); // account key -> Claude account id (to know which account ran a chat)
+const orgIds = new Map(); // account key -> organization id (Claude ties saved thinking to it)
 let relayState = 'starting'; // on | off | foreign (another wrapper is set) | failed | starting
 
 let ctx;
@@ -176,6 +180,122 @@ function panelHtml(webview) {
 </head>
 <body><script nonce="${nonce}" src="${js}"></script></body>
 </html>`;
+}
+
+// ---------- Short project notes (CLAUDE.md) for every new chat ----------
+
+/**
+ * Writes a short CLAUDE.md draft for the open project and shows it for you to review and save. Claude Code
+ * reads CLAUDE.md at the start of every chat in the folder, with any account, so a new chat per task starts with
+ * the right context for a few hundred tokens. It only reads the project (one cheap run); it never overwrites.
+ */
+async function setupProjectContext() {
+  const folder = workspaceFolders()[0];
+  if (!folder) return vscode.window.showInformationMessage('Open the project folder first.');
+  const file = path.join(folder, 'CLAUDE.md');
+  if (fs.existsSync(file)) {
+    const a = projectContext.assess(fs.readFileSync(file, 'utf8'));
+    const verdict = a.long ? 'It is long: every chat pays for all of it. Shorten it to the essentials.' : 'That is a good size.';
+    const pick = await vscode.window.showInformationMessage(`This project already has a CLAUDE.md (about ${a.tokens} tokens, ${a.lines} lines). ${verdict}`, 'Open It');
+    if (pick) await vscode.window.showTextDocument(vscode.Uri.file(file));
+    return undefined;
+  }
+  const account = accounts().find(isActive) || accounts()[0];
+  if (!account || signedOut(account)) return vscode.window.showWarningMessage('Sign in to an account first.');
+  const result = await vscode.window.withProgress({ location: vscode.ProgressLocation.Notification, title: 'Reading the project to write its notes' }, async () => {
+    const env = { ...process.env };
+    delete env[lib.ENV_KEY];
+    delete env.CLAUDECODE;
+    if (account.configDir) env[lib.ENV_KEY] = account.configDir;
+    try {
+      const out = await new Promise((resolve, reject) => {
+        execFile(claudeCommand(), projectContext.args({ model: cfg().get('handoffModel', 'haiku') }), { cwd: folder, env, timeout: 240000, windowsHide: true, maxBuffer: 20 * 1024 * 1024 }, (err, stdout, stderr) => (err && !stdout ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout)));
+      });
+      return projectContext.parse(out);
+    } catch (e) {
+      return { error: e.message };
+    }
+  });
+  if (result.error) return vscode.window.showWarningMessage(`Could not write the project notes: ${result.error}`);
+  // An unsaved CLAUDE.md in the project: you read it, fix the "Current focus" line, and save.
+  const doc = await vscode.workspace.openTextDocument(vscode.Uri.file(file).with({ scheme: 'untitled' }));
+  const editor = await vscode.window.showTextDocument(doc);
+  await editor.edit((b) => b.insert(new vscode.Position(0, 0), result.text));
+  return vscode.window.showInformationMessage(`Review these notes (about ${projectContext.estimateTokens(result.text)} tokens), fill in the current focus, and save. Claude reads them at the start of every chat here.`);
+}
+
+// ---------- Local connectors (MCP servers) shared by every account ----------
+
+let sharing = false;
+let sharedAt = 0;
+
+/** Runs Claude's own command for one account, so Claude does the writing of its settings. */
+function claudeFor(account, args) {
+  const env = { ...process.env };
+  delete env[lib.ENV_KEY];
+  if (account.configDir) env[lib.ENV_KEY] = account.configDir;
+  return new Promise((resolve, reject) => {
+    execFile(claudeCommand(), args, { env, timeout: 60000, windowsHide: true }, (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout)));
+  });
+}
+
+/**
+ * Makes every account's user-level MCP servers available in all accounts (additive only, see
+ * connectors.js). Claude's own `mcp add-json` writes them; login tokens are never touched.
+ * silent: automatic run (says nothing unless something was added or failed).
+ */
+async function shareConnectors({ silent = false } = {}) {
+  if (sharing) return;
+  const list = accounts().filter((a) => !signedOut(a));
+  if (list.length < 2) {
+    if (!silent) vscode.window.showInformationMessage('Add a second signed-in account to share connectors between accounts.');
+    return;
+  }
+  sharing = true;
+  try {
+    const views = [];
+    for (const a of list) {
+      let json = null;
+      try {
+        json = JSON.parse(await fs.promises.readFile(lib.claudeJsonPath(a.configDir), 'utf8'));
+      } catch {
+        // no settings file yet: the account has no servers
+      }
+      views.push({ key: key(a), label: a.label, servers: connectors.serversOf(json) });
+    }
+    const handled = ctx.globalState.get('connectorsHandled') || {};
+    const todo = connectors.plan(views, handled).filter((x) => connectors.validName(x.name));
+    const added = [];
+    const failed = [];
+    for (const x of todo) {
+      const target = findAccount(x.target);
+      if (!target) continue;
+      try {
+        await claudeFor(target, connectors.addArgs(x.name, x.config));
+        added.push(x);
+        log.info(`connector "${x.name}" added to ${target.label} (from ${(findAccount(x.from) || { label: x.from }).label})`);
+      } catch (e) {
+        failed.push({ ...x, error: e.message });
+        log.warn(`connector "${x.name}" not added to ${target.label}: ${e.message}`);
+      }
+    }
+    // Remember what was offered (not failures, so they are tried again next time).
+    await ctx.globalState.update('connectorsHandled', connectors.remember(handled, views, added));
+    const names = [...new Set(added.map((x) => x.name))];
+    if (added.length) vscode.window.showInformationMessage(`Shared ${names.length} connector${names.length === 1 ? '' : 's'} with your other accounts: ${names.join(', ')}. Any that need their own sign-in still need it once per account.`);
+    else if (failed.length) {
+      if (!silent) vscode.window.showWarningMessage(`Could not share ${failed[0].name}: ${failed[0].error}`);
+    } else if (!silent) vscode.window.showInformationMessage('Every account already has the same connectors.');
+  } finally {
+    sharing = false;
+    sharedAt = Date.now();
+  }
+}
+
+/** Automatic run: when the setting is on, at most every 10 minutes. */
+function autoShareConnectors() {
+  if (!cfg().get('shareConnectors', true) || Date.now() - sharedAt < 10 * 60 * 1000) return;
+  shareConnectors({ silent: true }).catch((e) => log.warn(`sharing connectors: ${e.message}`));
 }
 
 // ---------- Auto-start of a session window (one tiny message, then the schedule removes itself) ----------
@@ -902,6 +1022,7 @@ async function load(account, parts) {
   }
   if (parts.has('plan')) {
     jobs.push(lib.readAccountId(account.configDir).then((id) => accountIds.set(k, id)));
+    jobs.push(lib.readOrgId(account.configDir).then((id) => orgIds.set(k, id)));
     jobs.push(
       lib.readPlanUsage(account.configDir).then((p) => {
         if (p) offerPlan(k, p); // Claude's saved copy, used if it is newer than what the panel has
@@ -1130,6 +1251,33 @@ async function openPending() {
 
 const terminalName = (session) => `Claude: ${session.title.slice(0, 32)}`;
 
+/**
+ * For a chat that another organization wrote: which account should continue it? Returns that account to
+ * keep Claude's saved thinking (and a warm prompt cache) usable, or null to use the account in use now.
+ * Setting claudeAccounts.crossOrganizationChats: ask (default), original, or current. An answer is
+ * remembered per chat.
+ */
+async function accountToKeepThinking(session, active) {
+  const mode = cfg().get('crossOrganizationChats', 'ask');
+  if (mode === 'current') return null;
+  const list = accounts().map((a) => ({ key: key(a), label: a.label, accountId: accountIds.get(key(a)) || '', orgId: orgIds.get(key(a)) || '', signedIn: !signedOut(a) }));
+  const { cross, owner } = orgs.crossOrganization(session.owners, list, { key: key(active), orgId: orgIds.get(key(active)) || '' });
+  if (!cross) return null;
+  const ownerAccount = findAccount(owner.key);
+  if (mode === 'original') return ownerAccount;
+  const remembered = (ctx.globalState.get('chatAccountChoice') || {})[session.id];
+  if (remembered) return remembered === 'original' ? ownerAccount : null;
+  const pick = await vscode.window.showInformationMessage(
+    `"${session.title}" was started with ${owner.label}, in another organization. Claude cannot reuse its saved thinking with ${active.label}, so replies start slower and use more tokens. The messages, files and results all stay.`,
+    'Use Original Account',
+    'Use This Account'
+  );
+  if (!pick) return null;
+  const choice = { ...(ctx.globalState.get('chatAccountChoice') || {}), [session.id]: pick === 'Use Original Account' ? 'original' : 'current' };
+  await ctx.globalState.update('chatAccountChoice', choice);
+  return pick === 'Use Original Account' ? ownerAccount : null;
+}
+
 async function openSession(arg) {
   // History is shared, so a chat always continues with the account Claude is using now.
   const picked = accountFrom(arg);
@@ -1162,8 +1310,11 @@ async function openSession(arg) {
       vscode.window.showWarningMessage(`This chat ran in ${session.cwd || session.projectKey}, which no longer exists, so it cannot continue.`);
       return;
     }
+    // A chat written in another organization loses its saved thinking if another organization's account
+    // continues it. Offer to continue with the account that wrote it (see orgs.js).
+    const keep = await accountToKeepThinking(session, account);
     // Accounts with separate histories: the chat only exists in its own account's folder.
-    const own = picked && histKey(picked) !== histKey(account) ? picked : null;
+    const own = keep || (picked && histKey(picked) !== histKey(account) ? picked : null);
     if (own && signedOut(own)) {
       const pick = await vscode.window.showWarningMessage(`This chat belongs to ${own.label}, which is not signed in.`, 'Sign In');
       if (pick) signIn(own);
@@ -1233,6 +1384,7 @@ async function switchTo(arg) {
   await applyAccountSettings(account);
   post();
   autoRefresh(account, true);
+  autoShareConnectors();
   noteUse('switch');
   vscode.window.setStatusBarMessage(`$(account) Claude now uses ${account.label}. Open chats move over after their current reply.`, 8000);
   log.info(`switched to ${account.label}`);
@@ -1451,6 +1603,7 @@ async function addAccount() {
   }
   const account = { label, group: 'Accounts', configDir: dir };
   ensureAccountLinks(account); // with a shared home: same projects, chats, memory, skills and rules
+  setTimeout(autoShareConnectors, 60 * 1000); // after the first sign-in, give the new account the shared connectors
   await saveAccounts([...accounts(), account]); // keeps the default account when this is the first one added
   selectedKey = lib.normalizeDir(dir);
   await ctx.globalState.update('selected', selectedKey);
@@ -1500,6 +1653,22 @@ function activate(context) {
     log,
     claudeCommand,
     activeAccount: () => accounts().find(isActive) || accounts()[0],
+    handoffModel: () => cfg().get('handoffModel', 'haiku'),
+    // The accounts a chat can be handed to, with their numbers (see handoff.rank).
+    candidates: () =>
+      accounts().map((a) => {
+        const p = planCache.get(key(a));
+        return {
+          key: key(a),
+          label: a.label,
+          account: a,
+          signedIn: !signedOut(a),
+          weeklyPercent: p && p.weekly ? p.weekly.percent : NaN,
+          weeklyResetsAt: p && p.weekly ? p.weekly.resetsAt : null,
+          sessionPercent: p && p.session ? p.session.percent : 0,
+          sessionResetsAt: p && p.session ? p.session.resetsAt : null,
+        };
+      }),
     // A chat tab gets the usage line with every reply, so the panel updates without the relay.
     onUsage: (account, event) => {
       if (!account) return;
@@ -1552,6 +1721,9 @@ function activate(context) {
     reg('claudeAccounts.copySessionId', (arg) => arg && arg.sessionId && vscode.env.clipboard.writeText(arg.sessionId)),
     reg('claudeAccounts.searchSessions', searchAllChats),
     reg('claudeAccounts.rate', rateNow),
+    reg('claudeAccounts.setupProjectContext', setupProjectContext),
+    reg('claudeAccounts.handOff', () => chat.handOffActive()),
+    reg('claudeAccounts.shareConnectors', () => shareConnectors()),
     reg('claudeAccounts.exportUsage', exportUsage),
     reg('claudeAccounts.autoStarts', manageAutoStarts),
     reg('claudeAccounts.testAutoStart', testAutoStart),
@@ -1595,6 +1767,7 @@ function activate(context) {
   setupRelay();
   setTimeout(() => openPending(), 1500);
   setTimeout(() => runAutoStarts().catch(() => {}), 4000); // missed or due schedules from before a restart
+  setTimeout(autoShareConnectors, 30 * 1000); // connectors added in one account reach the others
 }
 
 function deactivate() {}
