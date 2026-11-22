@@ -2,3 +2,16 @@ node_modules/
 scripts/capture/out/
 scripts/capture/smoke.png
 *.vsix
+
+# added 2026-11-22: deps, builds and secrets
+dist/
+.next/
+__pycache__/
+*.egg-info/
+.venv/
+venv/
+.env
+.env.*
+!.env.example
+*.pem
+*.key
