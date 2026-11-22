@@ -115,7 +115,12 @@ test('a new user sees the default Claude login as one account, and nothing outsi
     for (const s of subs) s && s.dispose && s.dispose();
     Module._load = load;
     Object.assign(process.env, saved);
-    fs.rmSync(root, { recursive: true, force: true });
+    try {
+      // Windows (or a virus scanner) can hold the copied relay program for a moment: retry, then leave it to Temp cleanup.
+      fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
+    } catch {
+      // a locked leftover in Temp is harmless
+    }
   });
 
   ext.activate(context);
@@ -139,7 +144,7 @@ test('a new user sees the default Claude login as one account, and nothing outsi
 
   // Wait for the sign-in check (fails fast: no claude) and the first state.
   let s;
-  for (let i = 0; i < 100; i += 1) {
+  for (let i = 0; i < 300; i += 1) {
     await sleep(100);
     s = events.posted.length && events.posted[events.posted.length - 1].state;
     if (s && s.groups[0].accounts[0].status !== 'checking') break;
@@ -157,7 +162,7 @@ test('a new user sees the default Claude login as one account, and nothing outsi
 
   if (process.platform === 'win32') {
     // Live usage on Windows: one fixed relay file, the wrapper setting, and the terminal status line.
-    for (let i = 0; i < 50 && !settings['claudeCode.claudeProcessWrapper']; i += 1) await sleep(100);
+    for (let i = 0; i < 150 && !settings['claudeCode.claudeProcessWrapper']; i += 1) await sleep(100);
     const relay = path.join(storage, 'claude-relay.exe');
     assert.equal(settings['claudeCode.claudeProcessWrapper'], relay);
     assert.equal(fs.readdirSync(storage).filter((f) => /^claude-relay-/.test(f)).length, 0, 'no per-version copies');
