@@ -20,4 +20,9 @@
 - The session timeline stays small with many windows: thinner boxes, fewer time labels, day marks.
 - Weekly reminder notifications no longer repeat when usage refreshes (a reset on a half hour, like 11:30, used to look like a new week every time), and have a Mute Reminders button.
 - Weekly reminder notifications are rare and never repeat on refresh; auto-start sends from one window only and the new session shows right away.
+- Opening a chat that another organization wrote offers to continue it with the account that started it, so its saved thinking is not lost.
+- Local connectors (MCP servers) added in one account reach all accounts, additive only.
+- Hand off a chat to another account with a short summary, so switching accounts does not mean re-reading the whole chat.
+- Write Short Project Notes: a read-only, cheap run drafts a short CLAUDE.md for the open project, so every new chat starts with the right context.
+- A slow computer no longer makes every account show "Not found": sign-in checks run two at a time with a longer limit and fall back to the recorded account details.
 - Usage refreshes every 30 seconds while the panel is open (setting: refreshSeconds).

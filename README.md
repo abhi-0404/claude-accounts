@@ -73,6 +73,41 @@ Its header gives the advice, for example **"Aim for 60% per session"** (how much
 
 **Try it without waiting:** run **Claude Accounts: Test: Simulate Weekly Alert** to show a made-up alert (bell, notification and session windows) for 15 minutes, and **Claude Accounts: Test: Auto-Start in One Minute** to watch a real auto-start run.
 
+## A new chat for each task, with the right context
+
+The cheapest way to work is a **new chat for each task**: a short chat re-reads little. What keeps a new chat from starting blind is a short `CLAUDE.md` in the project folder, which Claude Code reads at the start of every chat there, with any account.
+
+Run **Claude Accounts: Write Short Project Notes (CLAUDE.md)** in a project that has none. One cheap, read-only run looks at the project and shows you a draft of at most 40 lines (what it is, layout, run and test commands, conventions, current focus, things not to do). You review it, fill in the current focus and save; it never overwrites a file. If the project already has one, the command tells you what it costs per chat (a good size is under about 1,500 tokens). Keep it to facts, and update the "Current focus" line when the focus changes.
+
+## Hand a chat to another account
+
+Switching accounts mid-chat is expensive: another organization's account has to re-read the whole chat (see the section below). **Hand off** carries a short summary instead.
+
+1. In a chat tab, click the hand-off button next to the attach buttons (or run **Claude Accounts: Hand Off Chat to Another Account**).
+2. Pick the account. The one whose weekly limit resets soonest, with room left, is suggested first, so limit that would expire unused gets used. Accounts that are out of limit or signed out are not offered.
+3. The account that knows the chat writes a summary of up to about 600 words (goal, what is done, decisions and why, files, current state, next steps, open questions). It uses the cheapest model, works on a copy of the chat, can use no tools, and saves nothing to your chat list, so the original chat is not touched.
+4. A new chat opens on the other account, in the same project folder, and starts from that summary. It costs a few thousand tokens instead of re-reading everything.
+
+The summary is also saved in the extension's storage (one file per project, replaced by the next hand-off) so you can read or edit it. The new chat stays on the account you chose. Fine details that were not in the summary are not carried; the old chat is still there to look things up. Claude's earlier thinking cannot move to another organization's account. The model that writes the summary is `claudeAccounts.handoffModel` (default `haiku`; if it cannot take a very long chat, the chat's own model is tried).
+
+## Connectors in every account
+
+**Local connectors** (MCP servers you add with `claude mcp add --scope user`) are saved per account. Claude Accounts makes every account have the ones any account has: it runs Claude's own `claude mcp add-json` for each account that lacks one. It only adds. It never removes or changes a server, never overwrites one with the same name, offers each server to each account once (so one you remove on purpose stays removed), and never copies login tokens. A server that needs its own sign-in still needs it once per account.
+
+It runs a few seconds after VS Code starts, after you switch or add an account, and with **Claude Accounts: Share Connectors Across Accounts**. Turn the automatic runs off with `claudeAccounts.shareConnectors`.
+
+**claude.ai connectors** (Gmail, Drive, Slack and so on, set up in claude.ai) belong to each account on Anthropic's side, so no extension can share them. Connect them once per account, or use accounts in one organization, which share the connectors the organization approves.
+
+## Switching accounts in the middle of a chat
+
+Claude ties the thinking it saves in a chat to the **organization** of the account that wrote it. Each Pro account is its own organization, and a team plan is another. If an account from a different organization continues the chat, Claude shows "Claude can't use thinking from another organization": your messages, files and results all stay, but the thinking is written again and the prompt cache starts cold, so the first replies are slower and use more tokens. No extension can change that rule.
+
+What Claude Accounts does about it, when you open a chat in its tab:
+
+- If the chat was started in another organization than the account in use, it asks once: **Use Original Account** (the chat continues with the account that started it, so nothing is lost) or **Use This Account** (for example because the original account is out of limit). Your answer is remembered for that chat.
+- Accounts in the same organization (for example two seats of one team) never trigger this.
+- Set `claudeAccounts.crossOrganizationChats` to `original` to always continue with the account that started the chat, or to `current` to never ask. The default is `ask`.
+
 ## Your usage history
 
 The extension keeps a local record of every 5-hour session (how far it went, when it started and ended), the weekly percentage over time, and which models each finished session used (replies and tokens per model, read from your chat transcripts). It is kept for three years, stays on your computer and is never sent anywhere. It is what makes the "aim" in the weekly reminder possible, and it is the base for learning how much each session should use, with which model, to finish a week.
@@ -115,12 +150,15 @@ Nothing moves. Your default login stays in `~/.claude` (on Windows `C:\Users\<yo
 | `claudeAccounts.liveUsage` | on | Live usage through the relay (Windows). |
 | `claudeAccounts.autoRefresh` | on | Check usage by itself while the panel is open. |
 | `claudeAccounts.refreshSeconds` | 30 | Seconds between those checks (15 to 600). |
+| `claudeAccounts.handoffModel` | haiku | The model that writes a hand-off summary. |
+| `claudeAccounts.shareConnectors` | on | Give every account the local connectors (MCP servers) any account has. |
+| `claudeAccounts.crossOrganizationChats` | ask | What to do with a chat another organization wrote: `ask`, `original` or `current`. |
 | `claudeAccounts.weeklyReminders` | on | Notify when a weekly limit is likely to go partly unused. |
 | `claudeAccounts.claudePath` | `claude` | The Claude command. If `claude` isn't installed, the copy inside the Claude Code extension is used. |
 
 ## Privacy
 
-The extension reads Claude's local files (chat list, usage numbers) and runs Claude's own `claude auth status` to show who is signed in. It never reads or copies your login token and sends nothing anywhere.
+The extension reads Claude's local files (chat list, usage numbers) and runs Claude's own `claude auth status` to show who is signed in. It never reads or copies your login token and sends nothing anywhere. If Claude is slow to answer, the panel falls back to the account details Claude keeps in `.claude.json` and only checks that a credentials file exists, without opening it.
 
 ## Enjoying it?
 

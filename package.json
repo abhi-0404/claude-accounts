@@ -151,6 +151,21 @@
         "command": "claudeAccounts.exportUsage",
         "title": "Export Usage History",
         "category": "Claude Accounts"
+      },
+      {
+        "command": "claudeAccounts.shareConnectors",
+        "title": "Share Connectors Across Accounts",
+        "category": "Claude Accounts"
+      },
+      {
+        "command": "claudeAccounts.handOff",
+        "title": "Hand Off Chat to Another Account",
+        "category": "Claude Accounts"
+      },
+      {
+        "command": "claudeAccounts.setupProjectContext",
+        "title": "Write Short Project Notes (CLAUDE.md)",
+        "category": "Claude Accounts"
       }
     ],
     "menus": {
@@ -359,6 +374,34 @@
           "minimum": 15,
           "maximum": 600,
           "description": "How often, in seconds, usage is checked automatically while the panel is open and the window is focused. Replies in a chat tab update it instantly anyway."
+        },
+        "claudeAccounts.crossOrganizationChats": {
+          "type": "string",
+          "scope": "application",
+          "enum": [
+            "ask",
+            "original",
+            "current"
+          ],
+          "enumDescriptions": [
+            "Ask when a chat from another organization is opened.",
+            "Always continue a chat with the account that started it, so its saved thinking stays usable.",
+            "Always continue with the account in use. Claude writes the thinking again, which is slower and uses more tokens."
+          ],
+          "default": "ask",
+          "description": "Claude ties the thinking it saves in a chat to the organization of the account that wrote it. Continuing the chat with an account from another organization loses that thinking (the messages and files stay). This chooses what to do."
+        },
+        "claudeAccounts.shareConnectors": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "Give every account the local connectors (MCP servers added with claude mcp add --scope user) that any account has. It only adds missing ones, never removes or changes one, and never copies login tokens. claude.ai connectors (Gmail, Drive and so on) belong to each account and are not affected."
+        },
+        "claudeAccounts.handoffModel": {
+          "type": "string",
+          "scope": "application",
+          "default": "haiku",
+          "description": "The model that writes the hand-off summary of a chat. The cheapest one is enough; if it cannot take a very long chat, the chat's own model is tried."
         }
       }
     }
