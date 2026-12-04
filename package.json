@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "Claude Accounts",
   "description": "Use several Claude Code accounts in VS Code. Chat in your own tab, watch each account's 5-hour and weekly usage live, switch accounts in one click, and find every chat and project in one panel.",
-  "version": "0.18.7",
+  "version": "0.18.8",
   "publisher": "abhi-0404",
   "license": "MIT",
   "engines": {

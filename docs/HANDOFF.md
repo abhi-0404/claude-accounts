@@ -1,5 +1,14 @@
 # Handoff
 
+## 2026-12-04: 0.18.8, idle accounts no longer signed out by the automatic usage check
+
+- Bug: Riya (3 Dec 13:18:09) and Abhishek personal (2 Dec 11:21:23) were signed out right after the PC woke. The automatic usage check started Claude for an account idle for hours; its 8-hour access token had run out, Claude tried to renew it, the server refused, and Claude wrote `.credentials.json` back with empty tokens 0.3-0.6 s after starting.
+- Fix: `lib.loginState(dir)` reads only `expiresAt` and whether both tokens are present (never the tokens). `lib.autoCheckBlock` says 'expired' (within 5 minutes of expiry), 'empty', 'busy' (file mid-write) or ''. `checkUsage(account, true)` skips Claude for those and sets `live.idle`; the panel shows "Idle" or "Sign in again". The reset-confirm timer now counts as automatic. Manual refresh and Refresh Everything still check (and renew).
+- `noteSignOut` logs a warning when a login loses its tokens during a usage check or a scheduled auto-start (expiry, start time, whether this window started Claude) and re-reads the sign-in. `statusFromFiles` treats an emptied login as signed out.
+- Not covered: macOS (Keychain, no file), and chats you open yourself still renew without our lock.
+- Reviewed by two Opus agent passes; first pass: 2 must-fix + 6 smaller, all fixed except auto-start blocking (kept: you opted in; it now logs). Tests: `node --test test/*.test.js`: 271 run, 270 pass, 1 skipped.
+- User step: sign Riya and Abhishek personal back in from the panel. Reload VS Code and Kiro windows to load 0.18.8.
+
 ## 2026-12-01: 0.18.7, every chat in a window on the window's account
 
 - Bug: the Kiroween 2006 window was switched to Ara MG at 22:29:53, but its empty "Claude Code" tab had started claude.exe at 22:29:38 on Abhishek. The old mover skipped tabs with no saved chat ("left Claude tab as it is"), so that chat kept spending Abhishek.
