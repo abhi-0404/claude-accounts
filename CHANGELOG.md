@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.18.8
+
+- An account you have not used for hours is no longer signed out by the automatic usage check. Its login had run out, so the check made Claude renew it in the background; when the server refused, Claude emptied the login. Automatic checks now skip a login that has run out (or is about to) and the panel shows it as idle. Pressing refresh, or using the account, renews it as before.
+- An account whose login is empty is no longer checked automatically; the panel says to sign in again.
+- If an account still loses its login during a check, the log says when its token ran out, when the check started and whether it was automatic, and the panel shows it as signed out right away.
+
 ## 0.18.7
 
 - A switch moves every chat in the window to the new account, including an empty new-chat tab whose Claude had already started on the old one (it kept spending the old account).

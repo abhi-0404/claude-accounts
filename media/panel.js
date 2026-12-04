@@ -235,7 +235,7 @@
     const each = state.groups.flatMap((g) => g.accounts).map((a) => {
       const lv = a.live || {};
       const last = Math.max(lv.error ? 0 : lv.checkedAt || 0, (a.usage && a.usage.fetchedAt) || 0);
-      return `${a.label}: ${last ? agoLong(last) : 'no usage yet'}${lv.error ? ' (last check failed)' : ''}`;
+      return `${a.label}: ${last ? agoLong(last) : 'no usage yet'}${lv.error ? ' (last check failed)' : lv.idle ? ' (idle, not checked)' : ''}`;
     });
     return `<span class="age" data-ago-short="${at}" title="${esc([`All accounts refreshed ${agoLong(at)}`, 'Refreshes by itself every 5 minutes while this panel is open. Last updated:', ...each].join('\n'))}">${ago(at)}</span>`;
   }
@@ -1186,7 +1186,9 @@
 Last asked Claude: ${new Date(lv.checkedAt).toLocaleTimeString()}` : '');
     // Freshness and refresh live in the section header, so the body is only the numbers.
     $('#usage-head').innerHTML = `${isLiveNow ? '<span class="live-dot" aria-label="live" title="Live"></span>' : ''}${u && u.fetchedAt ? `<span class="age" data-ago-short="${u.fetchedAt}" title="${esc(`Updated ${agoLong(u.fetchedAt)}. ${ageTip}`)}">${ago(u.fetchedAt)}</span>` : ''}<button class="icon-btn sync ${lv.checking ? 'spin' : ''}" data-act="refreshUsage" data-key="${esc(a.key)}" title="Check usage now" aria-label="Check usage now"${lv.checking ? ' disabled' : ''}>${I.sync}</button>`;
-    if (lv.error) html += `<p class="note warn-note" title="${esc(lv.error)}">Could not refresh just now. Showing the last saved numbers.</p>`;
+    if (lv.idle === 'expired') html += `<p class="note" title="Checking would make Claude renew the login in the background, and a refused renewal signs the account out.">Idle: this login's access token has run out, so automatic checks are paused. Press refresh or use the account to renew it.</p>`;
+    else if (lv.idle === 'empty') html += `<p class="note warn-note">This login has no tokens. Sign in again to see its usage.</p>`;
+    else if (lv.error) html += `<p class="note warn-note" title="${esc(lv.error)}">Could not refresh just now. Showing the last saved numbers.</p>`;
     if (!u) {
       html += `<p class="note">${lv.checking ? 'Asking Claude for usage…' : 'No usage yet. It appears after your first message with this account.'}</p>`;
     } else {

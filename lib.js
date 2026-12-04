@@ -52,7 +52,7 @@ function parseStatus(stdout) {
 
 /**
  * Who a login folder is signed in as, without running Claude: the account details Claude keeps in .claude.json,
- * and whether a credentials file exists (only its existence is checked, it is never opened). Used when the
+ * and whether a credentials file exists and still holds tokens (loginState: no token is kept or returned). Used when the
  * Claude command is slow or fails, so a busy computer never makes every account look logged out.
  * Returns null when the folder has nothing recorded yet.
  */
@@ -62,11 +62,57 @@ function statusFromFiles(dir) {
     const o = j && j.oauthAccount;
     if (!o || !o.emailAddress) return null;
     const home = dir || path.join(os.homedir(), '.claude');
-    const signedIn = fs.existsSync(path.join(home, '.credentials.json'));
+    // A login Claude emptied after a refused renewal is signed out although its file is still there.
+    const login = loginState(dir);
+    const signedIn = fs.existsSync(path.join(home, '.credentials.json')) && !(login && !login.unreadable && !login.hasTokens);
     return { loggedIn: signedIn, email: o.emailAddress || '', orgName: o.organizationName || '', plan: '', configDirectory: dir || '', fromFiles: true };
   } catch {
     return null;
   }
+}
+
+/**
+ * When a login's access token runs out, and whether it still holds tokens, from its credentials file.
+ * Only these two facts leave this function: the tokens themselves are never kept, returned or logged.
+ * Returns { expiresAt (ms, 0 when not recorded), hasTokens } or null when there is no file or it cannot be read.
+ */
+function loginState(dir) {
+  const home = dir || path.join(os.homedir(), '.claude');
+  let text;
+  try {
+    text = fs.readFileSync(path.join(home, '.credentials.json'), 'utf8');
+  } catch {
+    return null; // no file (on macOS the login is in the Keychain): unknown
+  }
+  let j;
+  try {
+    j = JSON.parse(text);
+  } catch {
+    return { unreadable: true }; // being rewritten by Claude right now, or damaged
+  }
+  const o = j && j.claudeAiOauth;
+  if (!o || typeof o !== 'object') return null; // holds other logins only (MCP servers): unknown
+  return { expiresAt: Number(o.expiresAt) || 0, hasTokens: Boolean(o.accessToken && o.refreshToken) };
+}
+
+// Claude renews a token this close to running out as soon as it starts, so treat it as run out already.
+const RENEW_MARGIN_MS = 5 * 60 * 1000;
+
+/**
+ * Why an automatic usage check must not start Claude for this login, or '' when it may.
+ * 'expired': the access token has run out, so starting Claude would make it renew the login with a
+ * single-use key; when the server refuses, Claude empties the login and the account is signed out
+ * (Riya on 3 Dec, Abhishek on 2 Dec). That renewal should happen only when the user acts.
+ * 'empty': the login holds no tokens (already signed out): there is nothing to check.
+ * 'busy': the file cannot be parsed, most likely because Claude is rewriting it (a renewal): skip this turn.
+ * Unknown state (no file, no claudeAiOauth block, no expiry recorded) does not block: the check behaves as before.
+ */
+function autoCheckBlock(state, now = Date.now()) {
+  if (!state) return '';
+  if (state.unreadable) return 'busy';
+  if (!state.hasTokens) return 'empty';
+  if (state.expiresAt && state.expiresAt <= now + RENEW_MARGIN_MS) return 'expired';
+  return '';
 }
 
 // At most two sign-in checks run at once: six together made each one take 30 seconds on a busy computer.
@@ -762,6 +808,9 @@ module.exports = {
   parseStatus,
   readStatus,
   statusFromFiles,
+  loginState,
+  autoCheckBlock,
+  RENEW_MARGIN_MS,
   limited,
   describe,
   claudeJsonPath,
