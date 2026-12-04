@@ -6,12 +6,15 @@
 
 const GRACE_MS = 10 * 60 * 1000; // a schedule that is more than this late is dropped, not run
 const MAX_AHEAD_MS = 8 * 24 * 60 * 60 * 1000;
-const MAX_SCHEDULED = 8;
+const FIVE_H = 5 * 60 * 60 * 1000;
 const FIRE_DELAY_MS = 45 * 1000; // sent just after the window opens, so the previous one has surely ended
 const SAME_WINDOW_MS = 5 * 60 * 1000; // two starts this close are the same window (reset times drift by seconds)
 
-/** The command line of the tiny message: the cheapest model, nothing saved to the chat list. */
-const messageArgs = () => ['-p', 'hi', '--model', 'haiku', '--no-session-persistence', '--output-format', 'json'];
+/**
+ * The command line of the tiny message: the cheapest model, nothing saved to the chat list, and none of what a
+ * chat normally loads (tools, connectors, skills, hooks, CLAUDE.md). That is about 600 tokens instead of 31,000.
+ */
+const messageArgs = () => ['-p', 'hi', '--model', 'haiku', '--no-session-persistence', '--output-format', 'json', '--tools', '', '--strict-mcp-config', '--setting-sources', '', '--disable-slash-commands', '--no-chrome', '--system-prompt', 'Reply with: ok'];
 
 const same = (a, b) => a.key === b.key && Math.abs(a.start - b.start) <= SAME_WINDOW_MS;
 
@@ -22,8 +25,8 @@ function add(list, item, now = Date.now()) {
   if (item.start <= now) return { list: cur, error: 'past' };
   if (item.start - now > MAX_AHEAD_MS) return { list: cur, error: 'too far ahead' };
   if (cur.some((x) => same(x, item))) return { list: cur, error: null };
-  if (cur.length >= MAX_SCHEDULED) return { list: cur, error: 'too many' };
-  return { list: [...cur, { key: item.key, start: item.start }].sort((a, b) => a.start - b.start), error: null };
+  const entry = item.auto ? { key: item.key, start: item.start, auto: true } : { key: item.key, start: item.start };
+  return { list: [...cur, entry].sort((a, b) => a.start - b.start), error: null };
 }
 
 const remove = (list, item) => (Array.isArray(list) ? list : []).filter((x) => !same(x, item));
@@ -41,7 +44,7 @@ const next = (list, now = Date.now()) => (Array.isArray(list) ? list : []).filte
 function normalize(list) {
   const out = [];
   for (const x of (Array.isArray(list) ? list : []).filter((y) => y && y.key && Number.isFinite(y.start)).sort((a, b) => a.start - b.start)) {
-    if (!out.some((y) => same(y, x))) out.push({ key: x.key, start: x.start });
+    if (!out.some((y) => same(y, x))) out.push(x.auto ? { key: x.key, start: x.start, auto: true } : { key: x.key, start: x.start });
   }
   return out;
 }
@@ -90,7 +93,66 @@ function claim(dir, item, now = Date.now()) {
   }
 }
 
+// The same window: starts within half a window of each other.
+const overlaps = (a, b) => a.key === b.key && Math.abs(a.start - b.start) < FIVE_H / 2;
+
+/**
+ * When an account shows a weekly alert, every window left before the reset gets an auto-start, so none is
+ * missed. A window is skipped when it has passed (or starts within a minute), when one is already scheduled
+ * for it, or when you unticked it (declined). Matched within half a window, not by exact time, because the
+ * alert's windows shift a little each refresh while no session is running. A stray extra one costs nothing:
+ * when due it sees the session already running and sends nothing (skipReason).
+ * anchored: a session is running, so the windows are its real ones (they follow its end time). Then the
+ * entries this function added (auto) move to the window they belong to, so a session you started yourself
+ * shifts them. Without a session the windows count from "now" and drift, so nothing is moved (an entry
+ * that kept moving would never come due). Entries you ticked yourself never move.
+ * Returns { list, added, moved }.
+ */
+function fill(list, declined, key, slots, now = Date.now(), { anchored = false } = {}) {
+  let cur = normalize(list);
+  const no = Array.isArray(declined) ? declined : [];
+  const added = [];
+  let moved = 0;
+  const future = (Array.isArray(slots) ? slots : []).filter((s) => s && !s.current && Number.isFinite(s.start) && s.start > now + 60 * 1000);
+  if (anchored) {
+    for (const x of cur) {
+      if (!x.auto || x.key !== key) continue;
+      const s = future.find((y) => overlaps(x, { key, start: y.start }));
+      if (s && s.start !== x.start && Math.abs(s.start - x.start) > SAME_WINDOW_MS) {
+        x.start = s.start;
+        moved += 1;
+      }
+    }
+    if (moved) cur = normalize(cur);
+  }
+  for (const s of future) {
+    const item = { key, start: s.start, auto: true };
+    if (cur.some((x) => overlaps(x, item)) || no.some((x) => overlaps(x, item))) continue;
+    const r = add(cur, item, now);
+    if (r.error) continue;
+    cur = r.list;
+    added.push(item);
+  }
+  return { list: cur, added, moved };
+}
+
+/** Schedules from another place (an editor's older own list) join the shared list, one per window, except past and unticked ones. */
+function join(list, more, declined = [], now = 0) {
+  let out = normalize(list);
+  for (const x of normalize(more)) {
+    if (x.start <= now || (declined || []).some((y) => overlaps(x, y)) || out.some((y) => overlaps(x, y))) continue;
+    out = normalize([...out, x]);
+  }
+  return out;
+}
+
+/** Records an unticked window (so fill() leaves it alone); ticking it again forgets that. Old ones are dropped. */
+function decline(declined, item, on, now = Date.now()) {
+  const keep = (Array.isArray(declined) ? declined : []).filter((x) => x && x.key && Number.isFinite(x.start) && x.start > now - FIVE_H && !overlaps(x, item));
+  return on ? keep : [...keep, { key: item.key, start: item.start }];
+}
+
 /** After sending, ask for usage a few times: the new window shows up on Claude's side after a short delay. */
 const CONFIRM_DELAYS_MS = [5000, 20000, 60000, 180000];
 
-module.exports = { claim, CONFIRM_DELAYS_MS, FIRE_DELAY_MS, normalize, SAME_WINDOW_MS, GRACE_MS, MAX_AHEAD_MS, MAX_SCHEDULED, messageArgs, add, remove, due, missed, next, skipReason };
+module.exports = { claim, CONFIRM_DELAYS_MS, FIRE_DELAY_MS, normalize, SAME_WINDOW_MS, GRACE_MS, MAX_AHEAD_MS, FIVE_H, messageArgs, add, join, fill, decline, remove, due, missed, next, skipReason };

@@ -16,7 +16,7 @@ test('applyResets drops a passed window to 0% and remembers when it reset', () =
   assert.equal(after.session.resetAt, plan.session.resetsAt);
   assert.equal(after.weekly.percent, 30, 'weekly not yet reset');
   assert.equal(after.extra.used, 5);
-  assert.equal(after.fetchedAt, now);
+  assert.equal(after.fetchedAt, now - 1000, 'as of the reset');
   assert.deepEqual(applyResets(after, now + 1000).reset, [], 'only once');
   assert.equal(nextReset([plan], now), now + 86400e3);
   assert.equal(nextReset([after, null], now), now + 86400e3);
@@ -121,4 +121,17 @@ test('mergePlans keeps the honest age and fills fields the answer left out', () 
   // No answer: keep what is known.
   assert.equal(mergePlans(null, saved, null), saved);
   assert.equal(mergePlans(null, null, null), null);
+});
+
+test('a passed reset counts as of the reset: numbers read after it win, and older ones do not come back', () => {
+  const H = 3600e3;
+  const now = Date.UTC(2026, 0, 10, 12);
+  const iso = (ms) => new Date(ms).toISOString();
+  const old = { fetchedAt: now - 20 * H, session: { percent: 60, resetsAt: iso(now - 18 * H) }, weekly: { percent: 5, resetsAt: iso(now + 48 * H) } };
+  const { plan } = applyResets(old, now);
+  assert.equal(plan.fetchedAt, now - 18 * H);
+  const newer = { fetchedAt: now - 2 * H, session: { percent: 10, resetsAt: iso(now + H) }, weekly: { percent: 31, resetsAt: iso(now + 48 * H) } };
+  assert.equal(choosePlan(plan, newer).weekly.percent, 31);
+  assert.equal(choosePlan(newer, plan).weekly.percent, 31);
+  assert.equal(choosePlan(plan, old).session.percent, 0, 'the saved copy from before the reset stays out');
 });

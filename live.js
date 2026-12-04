@@ -8,16 +8,19 @@ const lib = require('./lib');
 const ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--strict-mcp-config'];
 const START_TIMEOUT_MS = 30000;
 const REQUEST_TIMEOUT_MS = 15000;
+const CLOSE_GRACE_MS = 15000; // it may be renewing the login: stopping it halfway can lose the new login
 
 class UsageClient {
   constructor(configDir, claudePath = 'claude') {
     this.configDir = configDir || '';
     this.claudePath = claudePath;
     this.child = null;
+    this.proc = null; // the process itself, also after its pipe broke
     this.ready = null;
     this.pending = new Map();
     this.nextId = 0;
     this.inFlight = null;
+    this.closed = Promise.resolve(); // ends when a disposed Claude has really exited
   }
 
   start() {
@@ -27,6 +30,7 @@ class UsageClient {
     if (this.configDir) env[lib.ENV_KEY] = this.configDir;
     const child = spawn(this.claudePath, ARGS, { env, cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
     this.child = child;
+    this.proc = child;
     let buf = '';
     child.stdout.setEncoding('utf8');
     child.stdout.on('data', (d) => {
@@ -102,18 +106,23 @@ class UsageClient {
   }
 
   dispose() {
-    const child = this.child;
+    const child = this.proc;
     this.child = null;
+    this.proc = null;
     this.ready = null;
-    if (child) {
-      try {
-        child.stdin.end();
-      } catch {
-        // already closed
-      }
-      setTimeout(() => {
-        if (child.exitCode === null) child.kill();
-      }, 1500);
+    if (!child) return;
+    this.closed = new Promise((resolve) => {
+      if (child.exitCode !== null || child.signalCode !== null || !child.pid) return resolve();
+      const timer = setTimeout(() => child.kill(), CLOSE_GRACE_MS);
+      child.once('exit', () => {
+        clearTimeout(timer);
+        resolve();
+      });
+    });
+    try {
+      child.stdin.end();
+    } catch {
+      // already closed
     }
   }
 }
@@ -128,12 +137,15 @@ function planFromLive(answer, now = Date.now()) {
  * One check: start Claude, ask, stop it. A long-running process keeps answering from memory,
  * so every check starts a new one and gets what Claude knows right now.
  */
-async function fetchUsageOnce(configDir, claudePath) {
+async function fetchUsageOnce(configDir, claudePath, { hold = () => {}, child = () => {} } = {}) {
   const client = new UsageClient(configDir, claudePath);
   try {
-    return await client.getUsage();
+    const answer = client.getUsage();
+    child(client.proc);
+    return await answer;
   } finally {
     client.dispose();
+    hold(client.closed);
   }
 }
 
@@ -229,7 +241,9 @@ function applyResets(plan, now = Date.now()) {
       reset.push(name);
     }
   }
-  if (reset.length) next.fetchedAt = now;
+  // As of the reset, not of now: an older saved copy loses to it, but numbers read after the reset win, and the
+  // other limit (which did not reset) does not pass for fresh.
+  if (reset.length) next.fetchedAt = Math.max(plan.fetchedAt || 0, ...reset.map((name) => new Date(plan[name].resetsAt).getTime()));
   return { plan: reset.length ? next : plan, reset };
 }
 

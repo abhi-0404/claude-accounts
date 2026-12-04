@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "Claude Accounts",
   "description": "Use several Claude Code accounts in VS Code. Chat in your own tab, watch each account's 5-hour and weekly usage live, switch accounts in one click, and find every chat and project in one panel.",
-  "version": "0.15.0",
+  "version": "0.18.7",
   "publisher": "abhi-0404",
   "license": "MIT",
   "engines": {
@@ -14,7 +14,10 @@
   ],
   "main": "./extension.js",
   "activationEvents": [
-    "onStartupFinished"
+    "onStartupFinished",
+    "onWebviewPanel:claudeVSCodePanel",
+    "onView:claudeVSCodeSidebar",
+    "onView:claudeVSCodeSidebarSecondary"
   ],
   "contributes": {
     "viewsContainers": {
@@ -32,6 +35,12 @@
           "type": "webview",
           "id": "claudeAccounts.panel",
           "name": "Accounts"
+        },
+        {
+          "id": "claudeAccounts.browsers",
+          "name": "Browsers",
+          "visibility": "collapsed",
+          "icon": "resources/accounts.svg"
         }
       ]
     },
@@ -122,8 +131,26 @@
         "category": "Claude Accounts"
       },
       {
+        "command": "claudeAccounts.browsersRefresh",
+        "title": "Refresh Browsers",
+        "category": "Claude Accounts",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "claudeAccounts.browsersConnect",
+        "title": "Connect Accounts to Browsers",
+        "category": "Claude Accounts",
+        "icon": "$(plug)"
+      },
+      {
+        "command": "claudeAccounts.browsersDisconnect",
+        "title": "Disconnect",
+        "category": "Claude Accounts",
+        "icon": "$(debug-disconnect)"
+      },
+      {
         "command": "claudeAccounts.openChat",
-        "title": "New Session",
+        "title": "New Claude Code Chat",
         "category": "Claude Accounts",
         "icon": "$(comment-discussion)"
       },
@@ -171,6 +198,16 @@
     "menus": {
       "view/title": [
         {
+          "command": "claudeAccounts.browsersConnect",
+          "when": "view == claudeAccounts.browsers",
+          "group": "navigation@1"
+        },
+        {
+          "command": "claudeAccounts.browsersRefresh",
+          "when": "view == claudeAccounts.browsers",
+          "group": "navigation@2"
+        },
+        {
           "command": "claudeAccounts.openChat",
           "when": "view == claudeAccounts.panel",
           "group": "navigation@0"
@@ -204,6 +241,18 @@
           "command": "claudeAccounts.rate",
           "when": "view == claudeAccounts.panel",
           "group": "1_more@4"
+        }
+      ],
+      "view/item/context": [
+        {
+          "command": "claudeAccounts.browsersConnect",
+          "when": "view == claudeAccounts.browsers && viewItem == browser",
+          "group": "inline"
+        },
+        {
+          "command": "claudeAccounts.browsersDisconnect",
+          "when": "view == claudeAccounts.browsers && viewItem == link",
+          "group": "inline"
         }
       ],
       "webview/context": [
@@ -360,6 +409,12 @@
           "scope": "application",
           "default": true,
           "description": "Keep usage up to date by checking with Claude while the panel is open and the window is focused. See refreshSeconds for how often."
+        },
+        "claudeAccounts.autoStartOnAlert": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "When an account shows a weekly alert, tick every session window left before its reset for auto-start. Untick any you don't want; unticked ones stay unticked."
         },
         "claudeAccounts.weeklyReminders": {
           "type": "boolean",

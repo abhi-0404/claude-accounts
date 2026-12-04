@@ -114,6 +114,8 @@ svg { width: 16px; height: 16px; flex: none; fill: none; stroke: currentColor; s
   font-size: 11px; line-height: 18px; padding: 0 8px; border-radius: 9px;
   color: var(--ok); background: color-mix(in srgb, var(--ok) 15%, transparent);
 }
+button.badge { cursor: pointer; }
+button.badge:hover { background: color-mix(in srgb, var(--ok) 28%, transparent); }
 .pill {
   font-size: 11px; line-height: 18px; padding: 0 9px; border-radius: 9px;
   background: var(--soft); box-shadow: inset 0 0 0 1px var(--line);
@@ -881,3 +883,13 @@ button.tl-box.armed:hover, button.tl-box.armed:focus-visible { background: var(-
 .more-table.open > .mt-body { height: auto; opacity: 1; }
 .mt-inner { padding-bottom: 4px; }
 @media (prefers-reduced-motion: reduce) { .mt-head svg, .mt-body { transition: none; } }
+
+/* ---------- Project header (the folder this window works in) ---------- */
+
+/* A window is as long as its time: a 5-hour session is full length, 2 hours left is 40% of it */
+.tl-seg { min-width: 4px; }
+.tl-box, .possible .tl-box { margin: 0 0.5px; width: calc(100% - 1px); }
+.tl-more.ghost { visibility: hidden; }
+
+/* Accounts header: when every account was last refreshed, as in the Usage header */
+.group-head .age { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 1px; text-transform: none; letter-spacing: 0; font-weight: 400; }

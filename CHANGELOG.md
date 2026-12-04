@@ -1,5 +1,77 @@
 # Changelog
 
+## 0.18.7
+
+- A switch moves every chat in the window to the new account, including an empty new-chat tab whose Claude had already started on the old one (it kept spending the old account).
+- Click "In use" to apply that account again: any chat in this window still running on another account reopens on it once its current reply is done. Chats already on it, and chats of other windows, are left alone.
+- Which account a chat really uses is read from the running Claude itself, not guessed from the tab. A chat that cannot be matched to a tab for sure is not touched; a message says which chats to reopen.
+- A window also checks this once, a few seconds after it opens.
+
+## 0.18.6
+
+- Accounts no longer get signed out when the laptop wakes: every window started Claude for every account at the same moment, and an expired login can be renewed only once. Now one window asks per account, and every other window of every editor uses its answer.
+- "Could not refresh just now" shows less often: windows no longer ask for the same account at the same time, and Claude gets time to close.
+- Sign In fills in the account's email.
+
+## 0.18.5
+
+- The Accounts header shows when every account was last refreshed ("1m", "4h"), next to its refresh button.
+- Every account refreshes by itself every 5 minutes while the panel is open and the window is focused, one at a time (setting `claudeAccounts.autoRefresh`).
+
+## 0.18.4
+
+- Session boxes in the bell card are as long as their time: 2 hours left is 40% of a full 5-hour box, on one scale in every row.
+- A closed window no longer writes links into the default Claude folder.
+
+## 0.18.3
+
+- A refresh button in the Accounts header, before the sort arrows: refreshes the usage of every signed-in account.
+
+## 0.18.2
+
+- `/chrome` is faster (it asks only the account that has the browser) and uses fewer tokens: "open <site>" is done by the command itself, and the reply is one or two lines.
+
+## 0.18.1
+
+- `/chrome` takes a task after its first line: "/chrome Abhishek to Kaya", then what to do in that browser.
+
+## 0.18.0
+
+- The header shows the project name alone, with a Browsers section below the accounts: each Chrome browser with the Claude extension, the account it is signed in to, whether it is connected or in use, and the accounts linked to it.
+- `/chrome <account> to <browser>` in any chat connects any account to any browser (many to many); `/chrome` lists them. One account at a time uses a browser, others wait.
+- The chat icon opens a new Claude Code chat.
+- VS Code and Kiro share one account list and the same settings: add, rename, reorder or remove an account in one and the other follows.
+- Refresh Everything refreshes the usage of every signed-in account.
+- A chat on the default login sees the shared commands and agents too.
+- Usage of a session that ended while no window was open is recorded (it was shown as 0%), and an old number no longer replaces a newer one.
+- A window keeps its account over a reload even if you never switched in it.
+- Links to a shared home that was moved are repaired (chats written through them were not saved).
+
+## 0.17.2
+
+- Switching accounts moves every open chat: a chat tab is found by any of its names, including its latest message (the name Claude shows on the tab). Before, a chat you had continued kept running on the old account.
+- Titles added late in a chat of 256 KB to 1 MB are read again.
+
+## 0.17.1
+
+- The panel header names the project this window works in ("Claude Accounts: Kaya AI"), instead of a separate project line inside the panel. No folder open: it says "Accounts".
+
+## 0.17.0
+
+- One local file for every window of every editor: VS Code and Kiro show the same usage history, auto-starts and reminders. Before, each editor kept its own file and its windows overwrote each other, so weeks went missing.
+- Earlier weeks are back: what each editor recorded is joined, and an account whose login folder was moved keeps its weeks (matched by its Claude account and organization). Every week kept is listed under "By week" (three years); the chart goes back 26 weeks.
+- A crash or a damaged file no longer empties the history: saves are all-or-nothing, with a daily backup.
+- The auto-start message uses about 600 tokens instead of 31,000.
+
+## 0.16.0
+
+- The panel shows the project this window works in, as a header above the accounts (hover for the full path).
+
+- When an account shows a weekly alert, every session window left before its reset is ticked for auto-start by itself. Untick any you don't want: it stays unticked. There is no longer a limit on how many auto-starts can be set. Turn it off with the setting `claudeAccounts.autoStartOnAlert`.
+- New (not wired into the panel yet): `browser-mcp.js`, a local tool server that lends a Chrome profile to any account. `browser_task` waits its turn (one task per Chrome at a time, first come first served), browses as the profile's account and returns a short answer; `browser_status` shows who is using each profile and who waits.
+- Each VS Code window has its own account: switching in one window no longer moves the others, so two projects can use two accounts at the same time. A new window starts on the account used last, a project reopens on its own account, and a chat opened in a new window keeps the account it was opened with.
+- Chats open again after a switch in another window. The account used to live in user-wide settings, so a switch anywhere reloaded every Claude chat in every window and cancelled chats that were still loading. It is now kept per window and removed from those settings once.
+
 ## 0.15.0
 
 - A chat tab of its own, so the extension runs without any other extension.

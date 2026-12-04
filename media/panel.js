@@ -228,6 +228,18 @@
     }).map((x) => x.a);
   }
 
+  /** When every account was last refreshed ("1m", "4h"); the tip says how old each account's numbers are. */
+  function refreshedAll() {
+    const at = state.refreshedAllAt;
+    if (!at) return '';
+    const each = state.groups.flatMap((g) => g.accounts).map((a) => {
+      const lv = a.live || {};
+      const last = Math.max(lv.error ? 0 : lv.checkedAt || 0, (a.usage && a.usage.fetchedAt) || 0);
+      return `${a.label}: ${last ? agoLong(last) : 'no usage yet'}${lv.error ? ' (last check failed)' : ''}`;
+    });
+    return `<span class="age" data-ago-short="${at}" title="${esc([`All accounts refreshed ${agoLong(at)}`, 'Refreshes by itself every 5 minutes while this panel is open. Last updated:', ...each].join('\n'))}">${ago(at)}</span>`;
+  }
+
   function renderAccounts() {
     $('#accounts').innerHTML = state.groups
       .map((g) => {
@@ -235,6 +247,7 @@
         return `<div class="group ${closed ? 'closed' : ''}">
           <div class="group-head">
             <button class="toggle" data-toggle="g:${esc(g.name)}" aria-expanded="${!closed}">${I.chev}<span class="ellipsis">${esc(g.name)}</span><span class="count">${g.accounts.length}</span></button>
+            ${refreshedAll()}<button class="icon-btn sync refresh-all ${state.refreshingAll ? 'spin' : ''}" data-act="refreshAll" title="${state.refreshingAll ? 'Refreshing every account...' : 'Refresh the usage of every account'}" aria-label="Refresh the usage of every account"${state.refreshingAll ? ' disabled' : ''}>${I.sync}</button>
             <button class="icon-btn sort-btn ${ui.sortAccounts === 'manual' ? '' : 'on'}" data-act="sortAccounts" aria-pressed="${ui.sortAccounts !== 'manual'}" title="${ui.sortAccounts === 'manual' ? 'Your own order. Click to sort by the weekly reset, soonest first.' : 'Sorted by the weekly reset, soonest first. Click for your own order.'}" aria-label="Sort accounts by weekly reset">${I.sort}</button>
             <button class="icon-btn" data-act="add" data-group="${esc(g.name)}" title="Add an account to ${esc(g.name)}" aria-label="Add an account to ${esc(g.name)}">${I.plus}</button>
           </div>
@@ -307,7 +320,7 @@
     let side = '';
     if (a.status === 'error') side = '<span class="muted small" title="Claude Code was not found. Install Claude Code (the claude command), or set claudeAccounts.claudePath.">Not found</span>';
     else if (a.status === 'signedOut') side = `<button class="link" data-act="signIn" data-key="${esc(a.key)}">Sign in</button>`;
-    else if (a.active) side = '<span class="badge">In use</span>';
+    else if (a.active) side = `<button class="badge" data-act="switch" data-key="${esc(a.key)}" title="In use in this window. Click to apply ${esc(a.label)} again: any chat here still running on another account moves over.">In use</button>`;
     else if (a.status === 'signedIn') side = `<button class="pill" data-act="switch" data-key="${esc(a.key)}" title="Switch Claude to ${esc(a.label)}. VS Code, your project and chats stay as they are.">Switch</button>`;
     // Session (5-hour) and weekly usage, each in its own column so the numbers line up.
     const level = (p) => (p >= 100 ? 'full' : p >= 80 ? 'warn' : '');
@@ -1028,8 +1041,19 @@
     return `${h}h${m % 60 ? ` ${m % 60}m` : ''}`;
   }
 
-  const SAME_WINDOW_MS = 5 * 60 * 1000; // a schedule belongs to a window when their starts are this close
-  const armedFor = (a, start) => (state.autoStarts || []).find((x) => x.key === a.key && Math.abs(x.start - start) <= SAME_WINDOW_MS);
+  // A schedule belongs to a window when their starts are within half a window: the alert's windows shift a
+  // little each refresh while no session runs, and a ticked box should stay ticked.
+  const SAME_WINDOW_MS = 150 * 60 * 1000;
+  const armedFor = (a, start) => (state.autoStarts || []).find((x) => x.key === a.key && Math.abs(x.start - start) < SAME_WINDOW_MS);
+
+  // How long each window is, as a share of a full 5-hour session (1 = 5 hours, 0.4 = 2 hours left), and the
+  // length of a row in the same unit. Every row uses the same scale, so a window is as long as its time.
+  const FULL_SLOT_MS = 5 * 3600000;
+  function slotSizes(rows) {
+    const share = rows.map((row) => row.map((s) => Math.max(0, Math.min(1, (s.end - s.start) / FULL_SLOT_MS))));
+    const units = Math.max(1, ...share.map((r) => r.reduce((t, x) => t + x, 0)));
+    return { share, units };
+  }
 
   /**
    * The bell card. Header: the advice (aim per session), with the clock badge and the "why" icon.
@@ -1057,11 +1081,13 @@
     const hiddenList = slots.slice(visible.length);
     const dayOf = (ms) => atMinute(ms).toDateString();
     const weekday = (ms) => atMinute(ms).toLocaleDateString('en-US', { weekday: 'short' });
-    const seg = (s, i, j, lastInRow) => {
+    const seg = (s, i, j, lastInRow, share, narrow) => {
       const armed = armedFor(a, s.start);
       const waiting = s.start > Date.now() + 60000; // a window that starts later can be scheduled
       const rows = [`${dayTime(s.start)} to ${shortTime(s.end)}`];
       if (s.current) rows.push('Your current session');
+      const pct = Math.round(share * 100);
+      if (pct < 100) rows.push(`${s.current ? 'Time left' : 'Length'}|${spanText(s.end - s.start)} (${pct}% of a session)`);
       if (s.gain) rows.push(`Adds|about ${s.gain}% to the week`);
       if (waiting) rows.push(armed ? 'Auto-start is on. Click to cancel.' : 'Click to auto-start this session.');
       const label = `${s.current ? 'Current session' : 'Session'} ${dayTime(s.start)} to ${shortTime(s.end)}${armed ? ', auto-start on' : ''}`;
@@ -1071,15 +1097,19 @@
         : `<i class="${cls}" role="img" aria-label="${esc(label)}" data-tip="${esc(rows.join('\n'))}"></i>`;
       // Times sit on the boundaries, alternating above and below; a new day (or a new row) names the day.
       const newDay = i > 0 && dayOf(s.start) !== dayOf(slots[i - 1].start);
-      const text = s.current ? 'now' : `${newDay || (j === 0 && i > 0) ? `${weekday(s.start)} ` : ''}${tiny(s.start)}`;
-      const start = `<span class="tl-t ${j % 2 ? 'up' : 'down'}${j === 0 ? ' first' : ''}">${text}</span>`;
-      const end = lastInRow ? `<span class="tl-t ${(j + 1) % 2 ? 'up' : 'down'} end">${tiny(s.end)}</span>` : '';
-      const grow = Math.max(0.45, (s.end - s.start) / (5 * 3600000));
-      return `<div class="tl-seg${newDay && j > 0 ? ' day-start' : ''}" style="flex:${grow} 1 0">${box}${start}${end}</div>`;
+      // The row's first label leaves the day out when the next label on its side names one: both would not fit.
+      const dayNext = slots[i + 2] && dayOf(slots[i + 2].start) !== dayOf(slots[i + 1].start);
+      const text = s.current ? 'now' : `${newDay || (j === 0 && i > 0 && !dayNext) ? `${weekday(s.start)} ` : ''}${tiny(s.start)}`;
+      // A short last window has no room for two times: its end takes the place of its start (both are in the tip).
+      const oneTime = narrow && lastInRow && j > 0;
+      const start = oneTime ? '' : `<span class="tl-t ${j % 2 ? 'up' : 'down'}${j === 0 ? ' first' : ''}">${text}</span>`;
+      const end = lastInRow ? `<span class="tl-t ${(oneTime ? j : j + 1) % 2 ? 'up' : 'down'} ${narrow && j === 0 ? 'first' : 'end'}">${tiny(s.end)}</span>` : '';
+      return `<div class="tl-seg${newDay && j > 0 ? ' day-start' : ''}" style="flex:${share.toFixed(4)} 1 0">${box}${start}${end}</div>`;
     };
     const chunks = [];
     for (let k = 0; k < visible.length; k += perRow) chunks.push(visible.slice(k, k + perRow));
     const moreTip = ['More sessions until the reset', ...hiddenList.map((s) => `${dayTime(s.start)}|to ${shortTime(s.end)}`), 'Click to show all'].join('\n');
+    const { share, units } = slotSizes(chunks);
     const lines = chunks
       .map((row, r) => {
         const base = r * perRow;
@@ -1088,8 +1118,12 @@
           ? all
             ? '<button class="tl-more" data-act="tlAll" title="Show fewer sessions">Less</button>'
             : `<button class="tl-more" data-act="tlAll" data-tip="${esc(moreTip)}" aria-label="${hiddenList.length} more sessions, show all">+${hiddenList.length}</button>`
-          : '';
-        return `<div class="tl" role="group">${row.map((s, j) => seg(s, base + j, j, j === row.length - 1)).join('')}${chip}</div>`;
+          : all
+            ? '<span class="tl-more ghost" aria-hidden="true">Less</span>' // the same room in every row, so the scale matches
+            : '';
+        const free = units - share[r].reduce((t, x) => t + x, 0);
+        const rest = free > 0.001 ? `<i class="tl-rest" style="flex:${free.toFixed(4)} 1 0" aria-hidden="true"></i>` : '';
+        return `<div class="tl" role="group">${row.map((s, j) => seg(s, base + j, j, j === row.length - 1, share[r][j], (share[r][j] / units) * avail < 40)).join('')}${rest}${chip}</div>`;
       })
       .join('');
     const badge = mine.length
@@ -1421,6 +1455,11 @@ Output: ${num(r.output)} tokens`;
       case 'switch': return send('switch', { key });
       case 'signIn': return send('signIn', { key });
       case 'newSession': return send('newSession', { key });
+      case 'refreshAll': {
+        el.classList.add('spin');
+        el.disabled = true;
+        return send('refreshAll');
+      }
       case 'refreshUsage': {
         el.classList.add('spin');
         el.disabled = true;

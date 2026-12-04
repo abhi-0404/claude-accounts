@@ -100,6 +100,12 @@ function record(store, accountKey, plan, now = Date.now()) {
     changed = true;
   }
 
+  prune(acc, now);
+  return changed;
+}
+
+/** Drops what is older than three years and thins out samples older than 120 days. */
+function prune(acc, now = Date.now()) {
   const cutoff = now - KEEP;
   const detail = now - DETAIL;
   let prev = null;
@@ -110,7 +116,81 @@ function record(store, accountKey, plan, now = Date.now()) {
     return keep;
   }).slice(-60000);
   for (const id of Object.keys(acc.windows)) if (acc.windows[id].end < cutoff) delete acc.windows[id];
-  return changed;
+}
+
+const isStore = (x) => Boolean(x) && typeof x === 'object' && Boolean(x.accounts) && typeof x.accounts === 'object' && !Array.isArray(x.accounts);
+
+/** Adds one account's recorded data to another's: nothing is lost, and doing it twice changes nothing. */
+function mergeAccount(into, from) {
+  for (const [id, w] of Object.entries(from.windows || {})) {
+    const mine = into.windows[id] || Object.values(into.windows).find((m) => Math.abs(m.end - w.end) <= SAME_SESSION);
+    if (!mine) into.windows[id] = { ...w };
+    else {
+      mine.peak = Math.max(mine.peak, w.peak);
+      if (mine.models === undefined && w.models !== undefined) mine.models = w.models;
+    }
+  }
+  into.samples = into.samples.concat((from.samples || []).map((x) => ({ ...x })));
+}
+
+// A fixed order, also for samples of the same moment, so merging the same data again gives the same list.
+const rankOf = (n) => (n == null ? -1 : n);
+const bySample = (a, b) => a.at - b.at || rankOf(a.we) - rankOf(b.we) || rankOf(a.se) - rankOf(b.se) || rankOf(a.w) - rankOf(b.w) || rankOf(a.s) - rankOf(b.s);
+
+/** After merging: samples in order, without repeats. Lower numbers are kept (a limit can be raised mid-week). */
+function tidy(acc, now) {
+  const out = [];
+  acc.samples.sort(bySample);
+  for (const x of acc.samples) {
+    const p = out[out.length - 1];
+    if (p && p.se === x.se && p.we === x.we && p.s === x.s && p.w === x.w) continue;
+    out.push(x);
+  }
+  acc.samples = out;
+  prune(acc, now);
+}
+
+// A login folder that held two different accounts over time: its data is never joined to another folder.
+const MIXED = 'mixed';
+/** Notes folder -> account ids; a folder seen with two different accounts is marked for good. */
+function addIds(ids, more) {
+  for (const [k, id] of Object.entries(more || {})) ids[k] = ids[k] && ids[k] !== id ? MIXED : id;
+  return ids;
+}
+
+/** A new store with everything from all the given ones (windows of several editors, older files). */
+function mergeStores(stores, now = Date.now()) {
+  const out = emptyStore();
+  const ids = {};
+  for (const s of stores) {
+    if (!isStore(s)) continue;
+    for (const [k, acc] of Object.entries(s.accounts)) {
+      if (!acc || typeof acc.windows !== 'object' || !Array.isArray(acc.samples)) continue;
+      out.accounts[k] = out.accounts[k] || { windows: {}, samples: [] };
+      mergeAccount(out.accounts[k], acc);
+    }
+    addIds(ids, s.ids);
+  }
+  for (const acc of Object.values(out.accounts)) acc.samples.sort(bySample);
+  normalize(out);
+  for (const acc of Object.values(out.accounts)) tidy(acc, now);
+  if (Object.keys(ids).length) out.ids = ids;
+  return out;
+}
+
+/**
+ * The store as the panel uses it: data recorded under a login folder that is no longer listed (the account
+ * was moved) joins the listed account with the same Claude account id (store.ids). What has no match stays
+ * as it is. Only for showing: the stored file keeps every entry under its own folder.
+ */
+function fold(store, listed, now = Date.now()) {
+  const ids = store.ids || {};
+  const parts = [{ ...emptyStore(), accounts: {}, ids }];
+  for (const [k, acc] of Object.entries(store.accounts)) {
+    const home = listed.includes(k) || !ids[k] || ids[k] === MIXED ? k : listed.find((x) => ids[x] === ids[k]) ?? k;
+    parts.push({ accounts: { [home]: acc } });
+  }
+  return mergeStores(parts, now);
 }
 
 /**
@@ -212,14 +292,18 @@ function learnedShare(store, accountKey) {
   if (!acc) return null;
   let ds = 0;
   let dw = 0;
-  for (let i = 1; i < acc.samples.length; i += 1) {
-    const a = acc.samples[i - 1];
-    const b = acc.samples[i];
-    if (a.se !== b.se || a.we !== b.we || a.s == null || b.s == null || a.w == null || b.w == null) continue;
-    if (b.s > a.s && b.w >= a.w) {
+  // Growth counts from the highest numbers seen in the same windows, so a late, lower report from another
+  // window is not counted as growth when the numbers come back.
+  const tops = new Map();
+  for (const b of acc.samples) {
+    if (b.s == null || b.w == null) continue;
+    const id = `${b.se}|${b.we}`;
+    const a = tops.get(id);
+    if (a && b.s > a.s && b.w >= a.w) {
       ds += b.s - a.s;
       dw += b.w - a.w;
     }
+    tops.set(id, a ? { s: Math.max(a.s, b.s), w: Math.max(a.w, b.w) } : { s: b.s, w: b.w });
   }
   return ds >= 20 && dw > 0 ? Math.min(1, dw / ds) : null;
 }
@@ -233,7 +317,7 @@ function weekSummary(store, accountKey, weeklyResetsAt, now = Date.now()) {
   const wins = Object.values(acc.windows).sort((a, b) => a.start - b.start);
   const pick = (from, to) => wins.filter((w) => w.end > from && w.start < to).map((w) => ({ start: w.start, end: w.end, peak: w.peak, current: w.start <= now && now < w.end }));
   const sum = (slots) => ({ slots, count: slots.length, avg: slots.length ? Math.round(slots.reduce((t, w) => t + w.peak, 0) / slots.length) : null });
-  const lastWeekly = acc.samples.filter((x) => x.we === thisStart && x.w != null).reduce((m, x) => Math.max(m, x.w), -1);
+  const lastWeekly = acc.samples.filter((x) => x.we != null && Math.abs(x.we - thisStart) <= SAME_WEEK && x.w != null).reduce((m, x) => Math.max(m, x.w), -1);
   const first = acc.samples.length ? acc.samples[0].at : null;
   return {
     thisWeek: sum(pick(thisStart, end)),
@@ -412,4 +496,4 @@ function toCsv(rows) {
   return lines.join('\n');
 }
 
-module.exports = { modelMix, exportRows, toCsv, demoPlan, emptyStore, record, normalize, pattern, learnedShare, weekSummary, weeklyAlert, series, cycles, DEFAULT_SHARE, FIVE_H, WEEK };
+module.exports = { isStore, mergeStores, fold, addIds, modelMix, exportRows, toCsv, demoPlan, emptyStore, record, normalize, pattern, learnedShare, weekSummary, weeklyAlert, series, cycles, DEFAULT_SHARE, FIVE_H, WEEK };

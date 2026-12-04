@@ -10,7 +10,7 @@ const path = require('path');
 const RELAY = /claude-relay(-[\w.]+)?\.exe/i;
 
 function userDirs() {
-  const products = ['Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf'];
+  const products = ['Code', 'Code - Insiders', 'VSCodium', 'Cursor', 'Windsurf', 'Kiro'];
   const base =
     process.platform === 'win32'
       ? process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming')

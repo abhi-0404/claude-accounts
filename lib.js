@@ -91,14 +91,14 @@ function limited(task) {
  * Asks the Claude CLI which account a config folder is signed in to. A slow or failing answer falls back to
  * the recorded details (statusFromFiles); "not found" is only reported when the command itself does not exist.
  */
-function readStatus(dir, claudePath = 'claude', timeoutMs = 60000) {
+function readStatus(dir, claudePath = 'claude', timeoutMs = 60000, onChild = () => {}) {
   const env = { ...process.env };
   delete env[ENV_KEY];
   if (dir) env[ENV_KEY] = dir;
   return limited(
     () =>
       new Promise((resolve) => {
-        execFile(claudePath, ['auth', 'status'], { env, timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+        const child = execFile(claudePath, ['auth', 'status'], { env, timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
           const parsed = parseStatus(String(stdout || ''));
           if (parsed) return resolve(parsed);
           if (err && err.code !== 'ENOENT') {
@@ -107,6 +107,7 @@ function readStatus(dir, claudePath = 'claude', timeoutMs = 60000) {
           }
           resolve({ loggedIn: false, email: '', orgName: '', plan: '', error: err ? err.message : 'no status output' });
         });
+        onChild(child);
       })
   );
 }
@@ -393,19 +394,21 @@ async function readSessionMeta(file) {
   if (cached && cached.mtimeMs === st.mtimeMs && cached.size === st.size) return cached.meta;
 
   const head = await readChunk(file, 0, Math.min(HEAD_BYTES, st.size));
-  const tailStart = Math.max(0, st.size - TAIL_BYTES);
-  const tail = tailStart > HEAD_BYTES ? await readChunk(file, tailStart, st.size - tailStart) : '';
+  // The end too (titles and the latest message are added as a chat goes on), without reading the head twice.
+  const tailStart = Math.max(HEAD_BYTES, st.size - TAIL_BYTES);
+  const tail = st.size > HEAD_BYTES ? await readChunk(file, tailStart, st.size - tailStart) : '';
 
   let cwd = '';
   let firstPrompt = '';
   let customTitle = '';
   let aiTitle = '';
+  let lastPrompt = ''; // Claude names a chat tab after its latest message until it has a title
   const owners = new Set(); // account ids that ran this chat (Claude writes a session-owner line per turn)
   const scan = (text, wantStart) => {
     for (const line of text.split('\n')) {
       const owner = line.includes('"session-owner"') && line.match(/"accountUuid":"([0-9a-f-]{8,})"/i);
       if (owner) owners.add(owner[1].toLowerCase());
-      const wantTitle = line.includes('-title"');
+      const wantTitle = line.includes('-title"') || line.includes('"last-prompt"');
       if (!wantTitle && !(wantStart && (!cwd || !firstPrompt))) continue;
       let o;
       try {
@@ -415,6 +418,7 @@ async function readSessionMeta(file) {
       }
       if (o.type === 'custom-title' && o.customTitle) customTitle = o.customTitle;
       else if (o.type === 'ai-title' && o.aiTitle) aiTitle = o.aiTitle;
+      else if (o.type === 'last-prompt' && typeof o.lastPrompt === 'string' && o.lastPrompt) lastPrompt = o.lastPrompt;
       if (wantStart && !cwd && o.cwd) cwd = o.cwd;
       if (wantStart && !firstPrompt && o.type === 'user' && !o.isMeta) firstPrompt = promptText(o.message);
     }
@@ -431,10 +435,176 @@ async function readSessionMeta(file) {
     // no side file
   }
 
-  const title = (customTitle || aiTitle || firstPrompt || 'Untitled chat').replace(/\s+/g, ' ').trim();
-  const meta = { id, file, title, cwd, owners: [...owners], mtimeMs: st.mtimeMs, size: st.size };
+  const oneLine = (t) => String(t || '').replace(/\s+/g, ' ').trim();
+  const title = oneLine(customTitle || aiTitle || firstPrompt) || 'Untitled chat';
+  // Every name the chat can have on its tab, to find the chat behind an open tab.
+  const titles = [...new Set([customTitle, aiTitle, lastPrompt, firstPrompt].map(oneLine).filter(Boolean))];
+  const meta = { id, file, title, titles, cwd, owners: [...owners], mtimeMs: st.mtimeMs, size: st.size };
   metaCache.set(file, { mtimeMs: st.mtimeMs, size: st.size, meta });
   return meta;
+}
+
+/** True while a process with this id runs (EPERM: it runs, but belongs to someone else). */
+function pidAlive(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/**
+ * The Claude processes running right now and the login folder each one really uses. Claude writes
+ * sessions/<pid>.json in its own login folder while it runs, so the folder a file sits in is the account
+ * that process spends. configDirs: the login folders to look in ('' is the default ~/.claude).
+ */
+function liveSessions(configDirs, alive = pidAlive) {
+  const out = [];
+  const seen = new Set();
+  for (const dir of configDirs) {
+    const home = dir || path.join(os.homedir(), '.claude');
+    const k = normalizeDir(home);
+    if (seen.has(k)) continue;
+    seen.add(k);
+    let names = [];
+    try {
+      names = fs.readdirSync(path.join(home, 'sessions'));
+    } catch {
+      continue;
+    }
+    for (const n of names) {
+      if (!/^\d+\.json$/.test(n)) continue;
+      const s = readJson(path.join(home, 'sessions', n));
+      if (!s || !s.pid || !s.sessionId || !alive(s.pid)) continue;
+      out.push({ pid: s.pid, sessionId: s.sessionId, cwd: s.cwd || '', entrypoint: s.entrypoint || '', status: s.status || '', configDir: dir || '' });
+    }
+  }
+  return out;
+}
+
+function readJson(file) {
+  try {
+    return JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return null;
+  }
+}
+
+/** What a running Claude says it is doing ('idle', 'busy', 'waiting'), or '' once its file is gone. */
+function sessionStatus(configDir, pid) {
+  const s = readJson(path.join(configDir || path.join(os.homedir(), '.claude'), 'sessions', `${pid}.json`));
+  return (s && s.status) || '';
+}
+
+/** Every process's parent, as pid -> parent pid. One system call; empty if it fails. */
+function processParents() {
+  return new Promise((resolve) => {
+    const win = process.platform === 'win32';
+    const cmd = win ? 'powershell.exe' : 'ps';
+    const args = win
+      ? ['-NoProfile', '-NonInteractive', '-Command', 'Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId) $($_.ParentProcessId)" }']
+      : ['-A', '-o', 'pid=,ppid='];
+    execFile(cmd, args, { timeout: 20000, windowsHide: true, maxBuffer: 8 * 1024 * 1024 }, (err, out) => {
+      const map = new Map();
+      if (!err) {
+        for (const line of String(out).split(/\r?\n/)) {
+          const m = line.trim().match(/^(\d+)\s+(\d+)$/);
+          if (m) map.set(Number(m[1]), Number(m[2]));
+        }
+      }
+      resolve(map);
+    });
+  });
+}
+
+/** True when root started pid, directly or through a few helper processes (a relay, a shell). */
+function startedBy(pid, root, parents, hops = 4) {
+  let p = pid;
+  for (let i = 0; i < hops; i += 1) {
+    p = parents.get(p);
+    if (!p) return false;
+    if (p === root) return true;
+  }
+  return false;
+}
+
+/** The saved transcript of a chat, found by its id in any project folder of this history, or null. */
+function chatFile(projectsDir, sessionId) {
+  let dirs = [];
+  try {
+    dirs = fs.readdirSync(projectsDir, { withFileTypes: true });
+  } catch {
+    return null;
+  }
+  for (const d of dirs) {
+    if (!d.isDirectory() && !d.isSymbolicLink()) continue;
+    const f = path.join(projectsDir, d.name, `${sessionId}.jsonl`);
+    if (fs.existsSync(f)) return f;
+  }
+  return null;
+}
+
+/**
+ * Which open Claude tabs must be reopened so every chat in this window runs on activeDir.
+ * matched: the saved chat behind each tab (or null), from matchTabs. live: the running chats this window
+ * started, from liveSessions. A tab whose chat runs on another login is reopened on its chat id. Tabs with
+ * no known chat (new chats) take the wrong-account chats no tab claimed, but only when that pairing is
+ * certain: as many such tabs as such chats, and no running chat on the right account left unaccounted for.
+ * Otherwise nothing is guessed and `unsure` counts the chats left behind. Returns { moves, unsure }, where
+ * moves has one { reopen: sessionId } or null per tab.
+ */
+function planChatMoves(matched, live, activeDir) {
+  const home = (d) => normalizeDir(d || path.join(os.homedir(), '.claude'));
+  const here = home(activeDir);
+  const right = live.filter((s) => home(s.configDir) === here).map((s) => s.sessionId);
+  const wrong = live.filter((s) => home(s.configDir) !== here);
+  const wrongIds = new Set(wrong.map((s) => s.sessionId));
+  const claimed = new Set();
+  const plan = matched.map((m) => {
+    if (!m) return undefined;
+    if (wrongIds.has(m.id) && !right.includes(m.id) && !claimed.has(m.id)) {
+      claimed.add(m.id);
+      return { reopen: m.id };
+    }
+    return null; // on the right account, or not running: its next process starts on the window account
+  });
+  const left = wrong.filter((s) => !claimed.has(s.sessionId));
+  const open = plan.map((p, i) => (p === undefined ? i : -1)).filter((i) => i >= 0);
+  const rightFree = right.filter((id) => !matched.some((m) => m && m.id === id)).length;
+  let unsure = 0;
+  if (left.length && left.length === open.length && rightFree === 0) open.forEach((i, n) => (plan[i] = { reopen: left[n].sessionId }));
+  else unsure = left.length;
+  return { moves: plan.map((p) => (p === undefined ? null : p)), unsure };
+}
+
+const EMPTY_TAB = /^(claude( code)?|new (chat|conversation|session)|untitled( chat)?)?$/i;
+
+/**
+ * Which saved chat each open Claude tab shows. A tab is named after the chat's title or its latest message,
+ * cut short with "…". labels: tab titles in tab order; sessions: chats newest first; folder: this window's
+ * project. Returns one session (or null) per label; no chat is given to two tabs. A tab no name matches gets
+ * the newest unused chat of this project, unless it looks like a new, empty chat.
+ */
+function matchTabs(labels, sessions, folder = '') {
+  const clean = (t) => String(t || '').replace(/[.…]+$/, '').replace(/\s+/g, ' ').trim();
+  const used = new Set();
+  const here = (s) => folder && normalizeDir(s.cwd) === normalizeDir(folder);
+  const fits = (label, t) => t === label || t.startsWith(label) || (t.length >= 12 && label.startsWith(t));
+  const out = labels.map((raw) => {
+    const label = clean(raw);
+    if (!label) return null;
+    const hits = sessions.filter((s) => !used.has(s.id) && (s.titles || [s.title]).some((t) => fits(label, clean(t))));
+    const s = hits.find(here) || hits[0] || null;
+    if (s) used.add(s.id);
+    return s;
+  });
+  return out.map((s, i) => {
+    if (s || EMPTY_TAB.test(clean(labels[i]))) return s;
+    const guess = sessions.find((x) => !used.has(x.id) && here(x)) || null;
+    if (guess) used.add(guess.id);
+    return guess;
+  });
 }
 
 /** Every chat of an account, newest first (subagent transcripts are not separate chats). */
@@ -572,6 +742,14 @@ function fmtMoney(n) {
 }
 
 module.exports = {
+  matchTabs,
+  pidAlive,
+  liveSessions,
+  planChatMoves,
+  sessionStatus,
+  processParents,
+  startedBy,
+  chatFile,
   historyDir,
   fmtAgoShort,
   fmtResetShort,

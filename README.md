@@ -13,7 +13,7 @@ Runs on its own: it needs only Claude Code itself (the `claude` command), no oth
 
 <img src="https://raw.githubusercontent.com/abhi-0404/claude-accounts/main/docs/media/switch-accounts.gif" alt="Animation: every account with its 5-hour and weekly usage, switched with one click, no reload" width="520">
 
-Every account with its 5-hour and weekly usage. **Switch** moves Claude to that account without reloading VS Code, and the details below follow the account you pick. A bell warns before a week of usage goes unused.
+Every account with its 5-hour and weekly usage. **Switch** moves Claude in this window to that account without reloading VS Code, and the details below follow the account you pick. A bell warns before a week of usage goes unused.
 
 ### Chats and projects, filtered to the account
 
@@ -47,7 +47,7 @@ From most to least used:
 
 | Section | What it does |
 |---|---|
-| **Accounts** | Every account with its 5-hour and weekly usage. **Switch** moves Claude to that account without reloading VS Code. Drag to reorder. Right-click for sign out, usage page and more. |
+| **Accounts** | Every account with its 5-hour and weekly usage. **Switch** moves Claude in this window to that account without reloading VS Code; other windows keep theirs. Drag to reorder. Right-click for sign out, usage page and more. |
 | **Chats & projects** | **New session** opens a fresh chat tab with the selected account. **Chats** lists the chats that account ran, grouped by project (the open folder first); click one to continue it. **Projects** lists the folders that account worked in; click one to open it. Switch to **All** to see every account's chats or projects, each marked with the accounts that ran it. Search, and delete a chat (it goes to the trash). A green dot marks a chat running right now. |
 | **Usage** | The selected account's 5-hour and weekly limits with when they reset, and extra credits; the header shows how fresh the numbers are, with a refresh button. Usage also refreshes by itself every 30 seconds while the panel is open and the window is focused, and right away when you pick another account. **History & models** (folded) shows one frame at a time, **Weekly** or **Monthly** (a month draws the weekly limit as a saw-tooth that starts again at each reset): a smooth line of the weekly limit over its 5-hour session bars, dotted lines at the two resets, and a marker at now. Move the mouse onto the line to read it, or onto a bar to see that session's use; use the arrows or drag the chart for earlier weeks, and zoom with + and -. Models shows token share per model. |
 
@@ -69,7 +69,9 @@ Its header gives the advice, for example **"Aim for 60% per session"** (how much
 
 **Auto-start (optional):** click a future window to schedule it. At its start time, if no window is running, the extension sends one tiny message ("hi") with the cheapest model (Haiku) and nothing saved to your chat list, so the window begins on time even if you forget. The schedule then removes itself. It runs while VS Code is open; if VS Code was closed at that time, the schedule is dropped and you are told. Click the window again to cancel.
 
-**Where to see what is scheduled:** a clock in the status bar (the next time, and "+2" for more; hover for the list, click to cancel), the clock badge on the card, and the command **Claude Accounts: Show Scheduled Auto-Starts**. Schedules are saved, so refreshing the panel, switching accounts or reloading the window never loses them.
+When the bell shows, every window left before the reset is ticked for you. Untick the ones you don't want; an unticked window stays unticked. There is no limit on how many can be set. A ticked window never wastes usage: if a session is already running when it comes due, nothing is sent. Turn this off with the setting `claudeAccounts.autoStartOnAlert`.
+
+**Where to see what is scheduled:** a clock in the status bar (the next time, and "+2" for more; hover for the list, click to cancel), the clock badge on the card, and the command **Claude Accounts: Show Scheduled Auto-Starts**. Schedules and the usage history are kept in one local folder shared by every editor on this PC (`claude-accounts-data` in the shared home when one is set, else `~/.claude-accounts/.data`), so VS Code and Kiro show the same. Refreshing the panel, switching accounts or reloading the window never loses schedules.
 
 **Try it without waiting:** run **Claude Accounts: Test: Simulate Weekly Alert** to show a made-up alert (bell, notification and session windows) for 15 minutes, and **Claude Accounts: Test: Auto-Start in One Minute** to watch a real auto-start run.
 
@@ -97,6 +99,14 @@ The summary is also saved in the extension's storage (one file per project, repl
 It runs a few seconds after VS Code starts, after you switch or add an account, and with **Claude Accounts: Share Connectors Across Accounts**. Turn the automatic runs off with `claudeAccounts.shareConnectors`.
 
 **claude.ai connectors** (Gmail, Drive, Slack and so on, set up in claude.ai) belong to each account on Anthropic's side, so no extension can share them. Connect them once per account, or use accounts in one organization, which share the connectors the organization approves.
+
+## A different account in each window
+
+Each VS Code window has its own account. Switching in one window moves only that window (its Claude chats and new terminals); the other windows keep the account they use, so project 1 can run on one account while project 2 runs on another, at the same time.
+
+- A new window starts on the account you used last. A project opened again starts on the account it used before.
+- A chat opened in a new window (from another project) opens there on the account you opened it with.
+- The account is not written to your user settings, which every window shares. Older versions wrote `CLAUDE_CONFIG_DIR` into `claudeCode.environmentVariables` and `terminal.integrated.env.windows`; it is removed from there once. If you put `CLAUDE_CONFIG_DIR` back into `claudeCode.environmentVariables` yourself, every window takes it over and it is removed again.
 
 ## Switching accounts in the middle of a chat
 
@@ -133,6 +143,7 @@ On macOS and Linux, usage updates whenever Claude saves it, or with the refresh 
 | Usage looks old | Press the refresh icon in the Usage header. Numbers refresh on their own every 30 seconds while the panel is open. |
 | Two accounts look alike | Give them different names. Pictures show the account's initial, with more letters when initials clash. |
 | A chat will not open | Its project folder may have moved or been deleted. The message says which folder is missing. |
+| A chat stays loading in the Claude Code extension | Another window may have it open: Claude asks before it opens a chat in two places. Older versions also made every window reload its chats when you switched in one of them; update and reload each window once. |
 
 ## Where things are stored
 
@@ -148,7 +159,7 @@ Nothing moves. Your default login stays in `~/.claude` (on Windows `C:\Users\<yo
 | `claudeAccounts.accounts` | empty | Your accounts: `{ "label", "configDir" }`. Empty `configDir` is the default `~/.claude`. Usually managed from the panel. |
 | `claudeAccounts.homeDir` | empty | Optional shared home (see above). |
 | `claudeAccounts.liveUsage` | on | Live usage through the relay (Windows). |
-| `claudeAccounts.autoRefresh` | on | Check usage by itself while the panel is open. |
+| `claudeAccounts.autoRefresh` | on | Check usage by itself while the panel is open: the shown account and the one in use every `refreshSeconds`, every account every 5 minutes. |
 | `claudeAccounts.refreshSeconds` | 30 | Seconds between those checks (15 to 600). |
 | `claudeAccounts.handoffModel` | haiku | The model that writes a hand-off summary. |
 | `claudeAccounts.shareConnectors` | on | Give every account the local connectors (MCP servers) any account has. |

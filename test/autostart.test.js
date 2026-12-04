@@ -20,10 +20,34 @@ test('a schedule is added once, in time order, and only if it makes sense', () =
   assert.equal(a.add(list, { key: 'k', start: 'soon' }, NOW).error, 'invalid');
 });
 
-test('there is a limit, so a stray click cannot queue dozens', () => {
+test('there is no limit on how many are scheduled', () => {
   let list = [];
-  for (let i = 1; i <= a.MAX_SCHEDULED; i += 1) ({ list } = a.add(list, { key: 'k', start: NOW + i * H }, NOW));
-  assert.equal(a.add(list, { key: 'k', start: NOW + 20 * H }, NOW).error, 'too many');
+  for (let i = 1; i <= 30; i += 1) ({ list } = a.add(list, { key: 'k', start: NOW + i * 5 * H }, NOW));
+  assert.equal(list.length, 30);
+});
+
+test('an alert fills every window left, except passed, overlapping and unticked ones', () => {
+  const slots = [{ start: NOW, current: true }, { start: NOW + 2 * H }, { start: NOW + 7 * H }, { start: NOW + 12 * H }, { start: NOW + 17 * H, partial: true }];
+  const declined = [{ key: 'k', start: NOW + 12 * H + 20 * MIN }];
+  const { list, added } = a.fill([{ key: 'k', start: NOW + 7 * H + 3 * MIN }, { key: 'other', start: NOW + 2 * H }], declined, 'k', slots, NOW);
+  assert.deepEqual(added.map((x) => x.start), [NOW + 2 * H, NOW + 17 * H]);
+  assert.equal(list.filter((x) => x.key === 'k').length, 3, 'the existing one near 7h was kept, not doubled');
+});
+
+test('windows that drift between refreshes are not added again', () => {
+  const at = (now) => [1, 2, 3].map((i) => ({ start: now + i * 5 * H }));
+  let { list } = a.fill([], [], 'k', at(NOW), NOW);
+  assert.equal(list.length, 3);
+  ({ list } = a.fill(list, [], 'k', at(NOW + 40 * MIN), NOW + 40 * MIN));
+  assert.equal(list.length, 3);
+});
+
+test('unticking is remembered until ticked again, and old ones are dropped', () => {
+  const d = a.decline([], { key: 'k', start: NOW + 5 * H }, false, NOW);
+  assert.equal(d.length, 1);
+  assert.equal(a.fill([], d, 'k', [{ start: NOW + 5 * H + 30 * MIN }], NOW).added.length, 0);
+  assert.deepEqual(a.decline(d, { key: 'k', start: NOW + 5 * H }, true, NOW), []);
+  assert.deepEqual(a.decline(d, { key: 'x', start: NOW }, false, NOW + 11 * H).map((x) => x.key), ['x']);
 });
 
 test('a schedule runs once when due, and a long-missed one is dropped instead of run', () => {
@@ -49,6 +73,10 @@ test('the message is tiny, cheap and leaves no chat behind', () => {
   assert.deepEqual(args.slice(0, 2), ['-p', 'hi']);
   assert.ok(args.includes('haiku'));
   assert.ok(args.includes('--no-session-persistence'));
+  // Nothing a chat normally loads: no tools, connectors, skills or settings.
+  assert.equal(args[args.indexOf('--tools') + 1], '');
+  assert.equal(args[args.indexOf('--setting-sources') + 1], '');
+  assert.ok(args.includes('--strict-mcp-config'));
 });
 
 test('session windows run back to back from now to the weekly reset', () => {
@@ -135,4 +163,15 @@ test('window times are whole minutes and do not wobble between checks', () => {
   const second = history.weeklyAlert(mk(+150), 0.12, NOW, pace).slots;
   assert.deepEqual(first.map((s) => [s.start, s.end]), second.map((s) => [s.start, s.end]));
   for (const s of first.slice(1)) assert.equal(s.start % 60000, 0);
+});
+
+test('with a session running, auto-ticked windows follow its real windows; your own ticks stay put', () => {
+  const list = [{ key: 'k', start: NOW + 5 * H, auto: true }, { key: 'k', start: NOW + 10 * H, auto: true }, { key: 'k', start: NOW + 15 * H }];
+  const slots = [{ start: NOW, current: true }, { start: NOW + 3 * H }, { start: NOW + 8 * H }, { start: NOW + 13 * H }];
+  const r = a.fill(list, [], 'k', slots, NOW, { anchored: true });
+  assert.equal(r.moved, 2);
+  assert.deepEqual(r.list.map((x) => [x.start / H - NOW / H, Boolean(x.auto)]), [[3, true], [8, true], [15, false]]);
+  assert.deepEqual(r.added.map((x) => x.start), [], '13h is covered by your own 15h tick');
+  const drift = a.fill(list, [], 'k', slots, NOW);
+  assert.equal(drift.moved, 0, 'without a session nothing moves');
 });

@@ -22,6 +22,12 @@ const CLAUDE_OPEN = 'claude-vscode.editor.open';
 const USAGE_URL = 'https://claude.ai/settings/usage';
 const rating = require('./rating');
 const autostart = require('./autostart');
+const shared = require('./shared');
+const chromeLink = require('./chrome-link');
+const browsers = require('./browsers');
+const settingsSync = require('./sync');
+const broker = require('./broker');
+const oneCheck = require('./once');
 const remind = require('./remind');
 const orgs = require('./orgs');
 const connectors = require('./connectors');
@@ -94,19 +100,48 @@ function claudeCommand() {
 }
 
 /**
+ * A link whose target is gone (the shared home was moved) is pointed at the place it should have; chats
+ * written through a dead link are lost. Only links are replaced, never folders or files. True when repaired.
+ */
+function repairLink(p, target, type) {
+  try {
+    const st = fs.lstatSync(p, { throwIfNoEntry: false });
+    if (!st || !st.isSymbolicLink() || fs.existsSync(p) || !fs.existsSync(target)) return false;
+    const was = fs.readlinkSync(p);
+    if (type === 'file') fs.unlinkSync(p);
+    else fs.rmdirSync(p); // the link itself; fails on a folder with anything in it
+    fs.symlinkSync(target, p, type);
+    log.info(`repaired ${p}: it pointed to ${was}, which is gone; now ${target}`);
+    return true;
+  } catch (e) {
+    log.warn(`could not repair ${p}: ${e.message}`);
+    return false;
+  }
+}
+
+/**
  * Makes sure an account's folder uses the shared home: missing or empty folders become links to it.
  * Folders that already hold data are left alone and reported. Only when a shared home is set.
  */
 function ensureAccountLinks(account) {
   const home = homeDir();
   if (!home || !account.configDir || !fs.existsSync(home)) return;
-  fs.mkdirSync(account.configDir, { recursive: true });
+  try {
+    fs.mkdirSync(account.configDir, { recursive: true });
+  } catch (e) {
+    log.warn(`${account.label}: ${account.configDir} cannot be used now: ${e.message}`); // for example a missing drive
+    return;
+  }
   for (const d of SHARED_DIRS) {
     const p = path.join(account.configDir, d);
     const target = path.join(home, d);
     try {
       const st = fs.lstatSync(p, { throwIfNoEntry: false });
-      if (st && st.isSymbolicLink()) continue;
+      if (st && st.isSymbolicLink()) {
+        if (!fs.existsSync(p)) fs.mkdirSync(target, { recursive: true });
+        repairLink(p, target, 'junction');
+        continue;
+      }
       if (st && st.isDirectory()) {
         if (fs.readdirSync(p).length) {
           log.warn(`${account.label}: ${p} has its own data, so it is not linked to the shared home`);
@@ -125,7 +160,7 @@ function ensureAccountLinks(account) {
     const p = path.join(account.configDir, f);
     const target = path.join(home, f);
     try {
-      if (fs.lstatSync(p, { throwIfNoEntry: false }) || !fs.existsSync(target)) continue;
+      if (repairLink(p, target, 'file') || fs.lstatSync(p, { throwIfNoEntry: false }) || !fs.existsSync(target)) continue;
       fs.symlinkSync(target, p, 'file');
       log.info(`${account.label}: linked ${p} -> ${target}`);
     } catch (e) {
@@ -136,10 +171,17 @@ function ensureAccountLinks(account) {
 
 const key = (a) => lib.normalizeDir(a.configDir);
 const histKey = (a) => lib.normalizeDir(lib.historyDir(a.configDir));
-const ACTIVE_KEY = 'activeDir';
+const ACTIVE_KEY = 'activeDir'; // globalState: the account used last in any window (where a new window starts)
+const WINDOW_KEY = 'windowAccount'; // workspaceState: the account this project's window used last
 const claudeExtDir = () => lib.activeDirFromEnvList(vscode.workspace.getConfiguration('claudeCode').get('environmentVariables'));
-/** Login folder in use. With the Claude extension installed its setting decides (it may be changed there too). */
-const activeDir = () => (hasClaudeExtension() || !ctx ? claudeExtDir() : ctx.globalState.get(ACTIVE_KEY, claudeExtDir()));
+/** CLAUDE_CONFIG_DIR in the user-wide Claude extension setting, or null. All windows share it, so it is only read. */
+const globalSettingDir = () => {
+  const list = (vscode.workspace.getConfiguration('claudeCode').inspect('environmentVariables') || {}).globalValue;
+  return Array.isArray(list) && list.some((e) => e && e.name === lib.ENV_KEY) ? lib.activeDirFromEnvList(list) : null;
+};
+let windowDir = null; // the login folder this window uses ('' = the default ~/.claude); set in activate
+/** Login folder this window uses. Each VS Code window has its own, so two windows can use two accounts at once. */
+const activeDir = () => (windowDir === null ? claudeExtDir() : windowDir);
 const isActive = (a) => key(a) === lib.normalizeDir(activeDir());
 const workspaceFolders = () => (vscode.workspace.workspaceFolders || []).map((f) => f.uri.fsPath);
 const hasClaudeExtension = () => Boolean(vscode.extensions.getExtension('anthropic.claude-code'));
@@ -234,9 +276,10 @@ function claudeFor(account, args) {
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
-  return new Promise((resolve, reject) => {
-    execFile(claudeCommand(), args, { env, timeout: 60000, windowsHide: true }, (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout)));
+  const run = ({ child }) => new Promise((resolve, reject) => {
+    child(execFile(claudeCommand(), args, { env, timeout: 60000, windowsHide: true }, (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout))));
   });
+  return oneCheck.exclusive(account.configDir, 'settings', run);
 }
 
 /**
@@ -301,8 +344,142 @@ function autoShareConnectors() {
 // ---------- Auto-start of a session window (one tiny message, then the schedule removes itself) ----------
 
 let autoTimer;
-const autoList = () => autostart.normalize(ctx.globalState.get('autoStarts') || []); // older builds could hold a window twice
-const saveAuto = (list) => ctx.globalState.update('autoStarts', list);
+let disposed = false;
+// Auto-starts, unticked windows and reminders live in one file for all editors (see shared.js), so VS Code and
+// Kiro show the same ticks and never send the same message twice.
+const dataDir = () => shared.dataDir(homeDir());
+const locksDir = () => path.join(dataDir(), 'locks');
+let sharedFile = '';
+let sharedValues;
+function sharedState() {
+  const file = path.join(dataDir(), 'state.json');
+  if (file !== sharedFile) {
+    sharedFile = file;
+    sharedValues = shared.values(file);
+  }
+  return sharedValues;
+}
+/** Changes one shared value from what it is now (never from an old copy). */
+function changeShared(k, change) {
+  try {
+    sharedState().set(k, change);
+  } catch (e) {
+    log.warn(`shared ${k} not saved: ${e.message}`);
+  }
+}
+// The same account list and settings in every editor (see sync.js). Paths of this editor alone stay out.
+const SYNCED = ['liveUsage', 'openChatsIn', 'autoRefresh', 'autoStartOnAlert', 'weeklyReminders', 'refreshSeconds', 'crossOrganizationChats', 'shareConnectors', 'handoffModel'];
+let syncing = false;
+let syncAgain = false;
+let syncTimer;
+/**
+ * This editor's own settings, read from its file: another window may have written it a moment ago, and a file
+ * that cannot be read must not look like "everything removed". Null: not now.
+ */
+function ownSettings() {
+  const pick = (get) => ({ accounts: get('accounts'), values: Object.fromEntries(SYNCED.map((k) => [k, get(k)])) });
+  const gs = path.dirname(ctx.globalStorageUri.fsPath);
+  if (path.basename(gs).toLowerCase() !== 'globalstorage') return pick((k) => (cfg().inspect(k) || {}).globalValue);
+  try {
+    const all = settingsSync.parseSettings(fs.readFileSync(path.join(path.dirname(gs), 'settings.json'), 'utf8'));
+    return pick((k) => all[`claudeAccounts.${k}`]);
+  } catch {
+    return null;
+  }
+}
+
+/** Brings this editor and the others to the same account list and settings. */
+async function syncSettings() {
+  if (disposed) return;
+  if (syncing) {
+    syncAgain = true;
+    return;
+  }
+  syncing = true;
+  let lock;
+  try {
+    const editor = lib.normalizeDir(ctx.globalStorageUri.fsPath);
+    const stored = () => sharedState().get('settings');
+    const look = (local) => settingsSync.sync(stored(), editor, local, SYNCED);
+    let local = ownSettings();
+    if (!local || (!stored() && !(local.accounts || []).length)) return; // unreadable, or nothing set up yet
+    let out = look(local);
+    if (out.agreed && JSON.stringify(out.record) === JSON.stringify(stored())) return; // the usual case: no lock, no write
+    // One window of this editor at a time, from reading its settings until they are written.
+    const name = `sync-${require('crypto').createHash('sha1').update(editor).digest('hex').slice(0, 10)}`;
+    lock = await broker.acquire(name, { dir: locksDir(), owner: 'settings', pollMs: 100, maxWaitMs: 8000 });
+    for (let round = 0; round < 3 && !disposed; round += 1) {
+      local = ownSettings();
+      if (!local) return;
+      sharedState().set('settings', (cur) => (out = settingsSync.sync(cur, editor, local, SYNCED)).record);
+      if (out.agreed) return;
+      if (JSON.stringify(settingsSync.plain(local.accounts)) !== JSON.stringify(out.accounts)) {
+        await saveAccounts(out.accounts);
+        log.info(`account list brought up to date with your other editor: ${out.accounts.map((a) => a.label).join(', ')}`);
+      }
+      for (const k of SYNCED) {
+        if (JSON.stringify(local.values[k]) === JSON.stringify(out.values[k])) continue;
+        await cfg().update(k, out.values[k], vscode.ConfigurationTarget.Global);
+        log.info(`setting ${k} brought up to date with your other editor`);
+      }
+    }
+    log.warn('settings could not be brought up to date with the other editor; tried again in a minute');
+  } catch (e) {
+    if (e.code !== 'BUSY') log.warn(`settings not synced: ${e.message}`);
+  } finally {
+    if (lock) lock.release();
+    syncing = false;
+    if (syncAgain && !disposed) {
+      syncAgain = false;
+      clearTimeout(syncTimer);
+      syncTimer = setTimeout(syncSettings, 1000);
+    }
+  }
+}
+
+/** Once per editor: what older versions kept in this editor alone joins the shared file. */
+function importEditorState() {
+  if (ctx.globalState.get('sharedImported')) return;
+  const starts = ctx.globalState.get('autoStarts') || [];
+  const declined = ctx.globalState.get('autoStartsDeclined') || [];
+  const reminders = ctx.globalState.get('reminders');
+  try {
+    // Unticked windows first, so a tick another editor still remembers does not undo them.
+    if (declined.length) sharedState().set('autoStartsDeclined', (cur) => autostart.join(cur, declined));
+    if (starts.length) sharedState().set('autoStarts', (cur) => autostart.join(cur, starts, declinedAuto(), Date.now()));
+    if (reminders && !sharedState().get('reminders')) sharedState().set('reminders', (cur) => cur || reminders);
+    ctx.globalState.update('sharedImported', true);
+    if (starts.length) ctx.globalState.update('autoStarts', []); // moved, so an older window does not send them too
+  } catch (e) {
+    log.warn(`auto-starts of this editor not moved to the shared file yet: ${e.message}`);
+  }
+}
+const autoList = () => autostart.normalize(sharedState().get('autoStarts') || []); // older builds could hold a window twice
+const changeAuto = (change) => changeShared('autoStarts', (cur) => change(autostart.normalize(cur)));
+const declinedAuto = () => sharedState().get('autoStartsDeclined') || [];
+/** Remembers that you unticked (on = false) or ticked a window, so the alert's auto-fill respects it. */
+const markAuto = (item, on) => changeShared('autoStartsDeclined', (cur) => autostart.decline(cur, item, on));
+
+/**
+ * When an account shows a weekly alert (not a test one), every window left before its reset is ticked for
+ * auto-start, except ones you unticked. Turned off by claudeAccounts.autoStartOnAlert.
+ */
+function autoFillAlerts(info) {
+  if (!cfg().get('autoStartOnAlert', true)) return;
+  let changed = false;
+  for (const a of accounts()) {
+    const al = info.get(key(a)) && info.get(key(a)).alert;
+    if (!al || al.simulated || !signedIn(a)) continue;
+    const filled = (list) => autostart.fill(list, declinedAuto(), key(a), al.slots, Date.now(), { anchored: Boolean(al.inSession) });
+    const r = filled(autoList());
+    if (!r.added.length && !r.moved) continue;
+    changeAuto((list) => filled(list).list);
+    changed = true;
+    if (r.added.length) log.info(`auto-start: ${r.added.length} window(s) of ${a.label} ticked for its weekly alert`);
+    if (r.moved) log.info(`auto-start: ${r.moved} window(s) of ${a.label} moved to its running session's windows`);
+  }
+  if (changed) armAutoStarts();
+}
 const clock = (ms) => new Date(Math.round(ms / 60000) * 60000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 /** A status bar entry that shows while any auto-start is set: the next time, with all of them in the hover. */
@@ -327,7 +504,8 @@ async function manageAutoStarts() {
   }));
   const pick = await vscode.window.showQuickPick(items, { placeHolder: 'Scheduled auto-starts. Pick one to cancel it.' });
   if (!pick) return undefined;
-  await saveAuto(autostart.remove(autoList(), pick.item));
+  markAuto(pick.item, false);
+  changeAuto((list) => autostart.remove(list, pick.item));
   armAutoStarts();
   post();
   return vscode.window.setStatusBarMessage('$(check) Auto-start cancelled.', 4000);
@@ -337,8 +515,8 @@ async function manageAutoStarts() {
 async function testAutoStart() {
   const account = selectedAccount();
   if (!account) return undefined;
-  const r = autostart.add(autoList(), { key: key(account), start: Date.now() + 15 * 1000 });
-  await saveAuto(r.list);
+  const item = { key: key(account), start: Date.now() + 15 * 1000 };
+  changeAuto((list) => autostart.add(list, item).list);
   armAutoStarts();
   post();
   return vscode.window.showInformationMessage(`Auto-start test set for ${account.label} in about a minute. If no session window is running then, one tiny message is sent. Watch the clock in the status bar.`);
@@ -361,29 +539,35 @@ async function simulateAlert() {
 /** Wakes up at the next schedule (the one-minute tick is the safety net). */
 function armAutoStarts() {
   clearTimeout(autoTimer);
+  if (disposed) return;
   updateAutoBar();
   const next = autostart.next(autoList());
   if (next) autoTimer = setTimeout(() => runAutoStarts().catch((e) => log.warn(`auto-start: ${e.message}`)), Math.min(next.start + autostart.FIRE_DELAY_MS - Date.now() + 500, 2 ** 31 - 1));
 }
 
 async function runAutoStarts() {
-  let list = autoList();
+  const list = autoList();
   for (const item of autostart.missed(list)) {
     const account = findAccount(item.key);
-    vscode.window.showInformationMessage(`The auto-start for ${account ? account.label : 'an account'} at ${clock(item.start)} was skipped because VS Code was not open then.`);
-    list = autostart.remove(list, item);
+    // Not an account of this editor: left to the editor that lists it, for a day.
+    if (!account && Date.now() - item.start < 24 * 60 * 60 * 1000) continue;
+    changeAuto((cur) => autostart.remove(cur, item));
+    if (!account || !autostart.claim(locksDir(), { key: `missed-${item.key}`, start: item.start })) continue;
+    vscode.window.showInformationMessage(`The auto-start for ${account.label} at ${clock(item.start)} was skipped because ${signedOut(account) ? 'it is not signed in' : 'no editor was open then'}.`);
   }
   for (const item of autostart.due(list)) {
-    list = autostart.remove(list, item); // one-shot: gone whether it runs or not
-    await saveAuto(list);
-    // Every open window runs this; only the first one to claim it sends the message.
-    if (!autostart.claim(path.join(ctx.globalStorageUri.fsPath, 'locks'), item)) {
+    // Only a window that can send takes it: the account is listed here and known to be signed in. Otherwise
+    // it stays for another window, or for the next minute (right after a start the sign-in is not read yet).
+    const account = findAccount(item.key);
+    if (!account || !signedIn(account)) continue;
+    changeAuto((cur) => autostart.remove(cur, item)); // one-shot: gone whether it runs or not
+    // Every open window of every editor runs this; only the first one to claim it sends the message.
+    if (!autostart.claim(locksDir(), item)) {
       log.info('auto-start left to another window');
       continue;
     }
     await sendAutoStart(item);
   }
-  await saveAuto(list);
   armAutoStarts();
   post();
 }
@@ -400,8 +584,13 @@ function sendAutoStart(item) {
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
-  return new Promise((resolve) => {
-    execFile(claudeCommand(), autostart.messageArgs(), { env, timeout: 90000, windowsHide: true }, (err) => {
+  const send = ({ child }) => new Promise((resolve) => {
+    const late = autostart.skipReason(planCache.get(item.key), signedIn(account)); // again: this may have waited
+    if (late) {
+      log.info(`auto-start skipped for ${account.label}: ${late}`);
+      return resolve();
+    }
+    return child(execFile(claudeCommand(), autostart.messageArgs(), { env, timeout: 90000, windowsHide: true }, (err) => {
       if (err) {
         log.warn(`auto-start for ${account.label} failed: ${err.message}`);
         vscode.window.showWarningMessage(`The auto-start for ${account.label} could not run: ${err.message}`);
@@ -411,7 +600,11 @@ function sendAutoStart(item) {
         for (const d of autostart.CONFIRM_DELAYS_MS) setTimeout(() => checkUsage(account), d); // the new window appears after a short delay
       }
       resolve();
-    });
+    }));
+  });
+  return oneCheck.exclusive(account.configDir, 'auto-start', send, { maxWaitMs: autostart.GRACE_MS }).catch((e) => {
+    log.warn(`auto-start for ${account.label} failed: ${e.message}`);
+    vscode.window.showWarningMessage(`The auto-start for ${account.label} could not run: ${e.message}`);
   });
 }
 
@@ -455,7 +648,8 @@ async function rateNow() {
 function currentState() {
   const weekly = weeklyInfo();
   notifyWeeklyAlerts(weekly);
-  return { ...currentStateBase(weekly), rate: rating.shouldHint(ratingState()), autoStarts: autoList().map(({ key: k, start }) => ({ key: k, start })) };
+  autoFillAlerts(weekly);
+  return { ...currentStateBase(weekly), rate: rating.shouldHint(ratingState()), refreshingAll: Boolean(refreshingAll), refreshedAllAt, autoStarts: autoList().map(({ key: k, start }) => ({ key: k, start })) };
 }
 
 function currentStateBase(weekly) {
@@ -502,48 +696,172 @@ function handleResets() {
 /** Wakes up exactly when the next window resets, instead of waiting for the next minute. */
 function armResetTimer() {
   clearTimeout(resetTimer);
+  if (disposed) return;
   const at = live.nextReset([...planCache.values()]);
   if (!at) return;
   resetTimer = setTimeout(handleResets, Math.min(at - Date.now() + 500, 2 ** 31 - 1));
 }
 
 /** Keeps whichever numbers are newest: relay (per reply), Claude's saved copy, or a usage check. */
+const recorded = new Set(); // reports already written to the history (the same saved copy is read every minute)
 function offerPlan(k, candidate) {
+  // Recorded as reported, before a passed reset turns it into 0%: the last numbers of a session are its use.
+  if (candidate && candidate.fetchedAt && !recorded.has(`${k}|${candidate.fetchedAt}`)) {
+    recorded.add(`${k}|${candidate.fetchedAt}`);
+    history.record(usageHistory, k, candidate); // what the panel shows
+    if (history.record(rawHistory, k, candidate)) saveHistorySoon(); // what is stored
+  }
   const next = live.choosePlan(planCache.get(k), candidate);
   if (next) planCache.set(k, next);
   handleResets(); // numbers can arrive with a reset time already passed; also re-arms the timer
-  if (next && history.record(usageHistory, k, planCache.get(k))) saveHistorySoon();
 }
 
 // ---------- Usage history, weekly plan and "use it before it resets" alerts ----------
 
-let usageHistory = history.emptyStore();
+let rawHistory = history.emptyStore(); // as stored: every entry under the login folder it was recorded in
+let usageHistory = history.emptyStore(); // as shown: moved accounts joined (history.fold)
 let historySaveTimer;
-const historyFile = () => path.join(ctx.globalStorageUri.fsPath, 'usage-history.json');
+// One file for every window of every editor (see shared.js). Older versions kept one per editor, each window
+// overwriting the others, so weeks went missing; those files are read and joined, never changed.
+const historyFile = () => path.join(dataDir(), 'usage-history.json');
+const olderHistoryFiles = () => [path.join(ctx.globalStorageUri.fsPath, 'usage-history.json'), path.join(shared.dataDir(''), 'usage-history.json')].filter((f) => f !== historyFile());
+let historyDirty = false;
+let historyStamp = '';
 
-function loadUsageHistory() {
+const fileStamp = (file) => {
   try {
-    usageHistory = JSON.parse(fs.readFileSync(historyFile(), 'utf8'));
-    if (!usageHistory || !usageHistory.accounts) usageHistory = history.emptyStore();
-    if (history.normalize(usageHistory)) {
-      log.info('usage history: merged sessions recorded more than once');
-      saveHistorySoon();
-    }
+    const st = fs.statSync(file);
+    return `${st.mtimeMs}:${st.size}`;
   } catch {
-    usageHistory = history.emptyStore();
+    return '';
+  }
+};
+
+/** What this window shows: the stored data, with moved accounts joined (history.fold). */
+function adoptHistory(store) {
+  rawHistory = store;
+  usageHistory = history.fold(store, accounts().map(key));
+}
+
+/** First load: joins this editor's older file into the shared one. */
+function loadUsageHistory() {
+  const older = [];
+  for (const f of olderHistoryFiles()) {
+    try {
+      older.push(shared.readJson(f));
+    } catch (e) {
+      log.warn(`older usage history not read (${f}): ${e.message}`);
+    }
+  }
+  saveHistory(older);
+  learnHistoryIds().catch((e) => log.warn(`usage history: ${e.message}`));
+}
+
+/** Adds what this window recorded (and any extra stores) to the shared file, and takes over what others added. */
+function saveHistory(extra = []) {
+  clearTimeout(historySaveTimer);
+  try {
+    const store = shared.update(historyFile(), history.isStore, (cur) => history.mergeStores([cur, ...extra, rawHistory]));
+    historyDirty = false;
+    historyStamp = fileStamp(historyFile());
+    if (store) adoptHistory(store);
+  } catch (e) {
+    log.warn(`usage history not saved yet: ${e.message}`);
+    // Not lost: kept in this window and tried again. Older files are read again at the next start.
+    adoptHistory(history.mergeStores([...extra, rawHistory]));
+    saveHistorySoon(15000);
   }
 }
 
-function saveHistorySoon() {
+function saveHistorySoon(ms = 2000) {
+  if (disposed) return;
+  historyDirty = true;
   clearTimeout(historySaveTimer);
-  historySaveTimer = setTimeout(() => {
-    try {
-      fs.mkdirSync(path.dirname(historyFile()), { recursive: true });
-      fs.writeFileSync(historyFile(), JSON.stringify(usageHistory));
-    } catch (e) {
-      log.warn(`usage history not saved: ${e.message}`);
+  historySaveTimer = setTimeout(() => saveHistory(), ms);
+}
+
+/** Another window or editor saved: take its data over. Returns true when something was read. */
+function refreshHistory() {
+  const stamp = fileStamp(historyFile());
+  if (!stamp || stamp === historyStamp) return false;
+  try {
+    const store = shared.readJson(historyFile());
+    if (!history.isStore(store)) return false;
+    historyStamp = stamp;
+    adoptHistory(history.mergeStores([store, rawHistory]));
+    return true;
+  } catch {
+    return false; // busy or being replaced: the next look gets it
+  }
+}
+
+/**
+ * Remembers which Claude account each login folder belongs to, so an account keeps its weeks after its folder
+ * was moved or renamed (the id and organization must both match).
+ */
+async function learnHistoryIds() {
+  const ids = {};
+  for (const dir of new Set([...Object.keys(rawHistory.accounts), ...accounts().map(key)])) {
+    const [id, org] = [await lib.readAccountId(dir), await lib.readOrgId(dir)];
+    if (id && org) ids[dir] = `${id}|${org}`;
+  }
+  if (disposed) return;
+  rawHistory.ids = history.addIds({ ...rawHistory.ids }, ids);
+  saveHistory();
+  post();
+}
+
+/**
+ * The /chrome command and the server it adds to accounts run from a copy in the shared data folder, so an
+ * update of the extension never breaks them. The command file goes to the shared home (all accounts see it);
+ * a chrome.md of your own is left alone.
+ */
+function installChromeCommand() {
+  if (disposed) return;
+  try {
+    const bin = path.join(dataDir(), 'bin');
+    fs.mkdirSync(bin, { recursive: true });
+    const same = (f, text) => fs.existsSync(f) && fs.readFileSync(f, 'utf8') === text;
+    for (const f of ['shared.js', 'broker.js', 'chrome-link.js']) {
+      const text = fs.readFileSync(path.join(ctx.extensionPath, f), 'utf8');
+      if (same(path.join(bin, f), text)) continue;
+      const tmp = path.join(bin, `${f}.${process.pid}.tmp`);
+      fs.writeFileSync(tmp, text);
+      fs.renameSync(tmp, path.join(bin, f));
     }
-  }, 2000);
+    if (!homeDir() || !fs.existsSync(homeDir())) return;
+    const file = path.join(homeDir(), 'commands', 'chrome.md');
+    const text = chromeLink.commandFile(path.join(bin, 'chrome-link.js'));
+    if (fs.existsSync(file) && (same(file, text) || !/chrome-link\.js/.test(fs.readFileSync(file, 'utf8')))) return;
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    fs.writeFileSync(file, text);
+    log.info('the /chrome command is ready in every account');
+  } catch (e) {
+    log.warn(`/chrome not installed: ${e.message}`);
+  }
+}
+
+let sharedWatch;
+let sharedWatchTimer;
+/** Watches the shared folder, so a tick or new usage in one editor shows in the others at once. */
+function watchShared() {
+  try {
+    if (sharedWatch) sharedWatch.close();
+    fs.mkdirSync(dataDir(), { recursive: true });
+    sharedWatch = fs.watch(dataDir(), (_e, name) => {
+      if (name && name !== 'state.json' && name !== 'usage-history.json') return;
+      clearTimeout(sharedWatchTimer);
+      sharedWatchTimer = setTimeout(() => {
+        syncSettings();
+        refreshHistory();
+        armAutoStarts();
+        post();
+      }, 400);
+    });
+    sharedWatch.on('error', () => {}); // the minute tick still refreshes
+  } catch (e) {
+    log.warn(`shared data folder not watched: ${e.message}`);
+  }
 }
 
 /** Weekly plan for every account: this/last week's 5-hour slots, the learned session share and any alert. */
@@ -566,8 +884,8 @@ function weeklyInfo() {
     const share = history.learnedShare(usageHistory, k);
     const weeklyReset = plan && plan.weekly && plan.weekly.resetsAt;
     info.set(k, {
-      series: history.series(usageHistory, k, Date.now() - 92 * 24 * 3600 * 1000),
-      cycles: history.cycles(usageHistory, k, weeklyReset),
+      series: history.series(usageHistory, k, Date.now() - 27 * 7 * 24 * 3600 * 1000),
+      cycles: history.cycles(usageHistory, k, weeklyReset, 156), // every week kept (three years)
       weeklyReset: weeklyReset || null,
       summary: history.weekSummary(usageHistory, k, weeklyReset),
       share,
@@ -585,17 +903,17 @@ function weeklyInfo() {
  */
 function notifyWeeklyAlerts(info) {
   if (!cfg().get('weeklyReminders', true)) return;
-  let state = ctx.globalState.get('reminders') || remind.empty();
+  const state = sharedState().get('reminders') || remind.empty();
   for (const a of accounts()) {
     const alert = info.get(key(a)) && info.get(key(a)).alert;
     if (!alert) continue;
-    const d = remind.decide(state, key(a), alert, Date.now(), { focused: vscode.window.state.focused, inSession: Boolean(alert.inSession) });
+    const decide = (s) => remind.decide(s, key(a), alert, Date.now(), { focused: vscode.window.state.focused, inSession: Boolean(alert.inSession) });
+    const d = decide(state);
     if (!d.notify) continue;
-    state = d.state;
-    ctx.globalState.update('reminders', state);
+    changeShared('reminders', (cur) => decide(cur || remind.empty()).state); // from what is stored now, so another window's entry stays
     // Every open window gets here: only the first one to claim it shows the notification.
     const lock = { key: `notify-${key(a)}-${alert.level}${alert.simulated ? '-test' : ''}`, start: d.cycle };
-    if (!alert.simulated && !autostart.claim(path.join(ctx.globalStorageUri.fsPath, 'locks'), lock)) continue;
+    if (!alert.simulated && !autostart.claim(locksDir(), lock)) continue;
     const when = new Date(alert.resetsAt).toLocaleString([], { weekday: 'short', hour: 'numeric' });
     const test = alert.simulated ? 'Test: ' : '';
     const msg = test + (alert.level === 'final'
@@ -772,7 +1090,7 @@ function syncStatusLines(relay) {
 
 /** With a shared home set, every account uses it; new accounts get linked as soon as they appear. */
 function linkAllAccounts() {
-  if (!homeDir()) return;
+  if (disposed || !homeDir()) return; // a closed window must not write links
   accounts().forEach(ensureAccountLinks);
   linkDefaultProjects();
 }
@@ -786,14 +1104,35 @@ function linkDefaultProjects() {
   const home = path.join(homeDir(), 'projects');
   const defDir = path.join(os.homedir(), '.claude');
   const defProjects = path.join(defDir, 'projects');
+  // The commands and agents of the shared home, for a chat on the default login; its own folders are left alone.
+  for (const d of ['commands', 'agents']) {
+    const p = path.join(defDir, d);
+    const target = path.join(homeDir(), d);
+    try {
+      if (!fs.existsSync(defDir) || !fs.existsSync(target) || repairLink(p, target, 'junction') || fs.lstatSync(p, { throwIfNoEntry: false })) continue;
+      fs.symlinkSync(target, p, 'junction');
+      log.info(`linked ${p} -> ${target}`);
+    } catch (e) {
+      if (e.code !== 'EEXIST') log.warn(`could not link ${p}: ${e.message}`);
+    }
+  }
   try {
     if (!fs.existsSync(home) || !fs.existsSync(defProjects)) return;
     if (fs.lstatSync(defDir).isSymbolicLink() || fs.lstatSync(defProjects).isSymbolicLink()) return;
-    const have = new Set(fs.readdirSync(defProjects).map((n) => n.toLowerCase()));
+    const have = new Map(fs.readdirSync(defProjects).map((n) => [n.toLowerCase(), n]));
     for (const e of fs.readdirSync(home, { withFileTypes: true })) {
-      if (!e.isDirectory() || have.has(e.name.toLowerCase())) continue;
-      fs.symlinkSync(path.join(home, e.name), path.join(defProjects, e.name), 'junction');
-      log.info(`linked ${path.join(defProjects, e.name)} -> shared home`);
+      if (!e.isDirectory()) continue;
+      const there = have.get(e.name.toLowerCase());
+      if (there) {
+        repairLink(path.join(defProjects, there), path.join(home, e.name), 'junction');
+        continue;
+      }
+      try {
+        fs.symlinkSync(path.join(home, e.name), path.join(defProjects, e.name), 'junction');
+        log.info(`linked ${path.join(defProjects, e.name)} -> shared home`);
+      } catch (err) {
+        if (err.code !== 'EEXIST') throw err; // another window linked it at the same moment
+      }
     }
   } catch (e) {
     log.warn(`could not link projects into ${defProjects}: ${e.message}`);
@@ -841,7 +1180,7 @@ const selectedAccount = () => findAccount(selectedKey) || accounts().find(isActi
  * confirmation after a reset) does this: the server is tightly rate limited, and live numbers arrive
  * through the relay after every reply anyway.
  */
-async function checkUsage(account) {
+async function checkUsage(account, automatic) {
   if (!account || !signedIn(account)) return;
   const k = key(account);
   const info = liveInfo.get(k) || { checking: false, checkedAt: 0, error: null };
@@ -849,11 +1188,21 @@ async function checkUsage(account) {
   liveInfo.set(k, { ...info, checking: true });
   post();
   try {
-    const answer = await live.fetchUsageOnce(account.configDir, claudeCommand());
-    const livePlan = live.planFromLive(answer);
-    if (!livePlan) throw new Error('Claude has no usage numbers right now');
+    const livePlan = await oneCheck.once({
+      dir: dataDir(),
+      configDir: account.configDir,
+      kind: 'usage',
+      maxAgeMs: USAGE_SHARE_MS,
+      errorAgeMs: automatic ? AUTO_RETRY_MS : USAGE_SHARE_MS,
+      keepError: (m) => !/^could not start Claude/.test(m),
+      job: async (tools) => {
+        const plan = live.planFromLive(await live.fetchUsageOnce(account.configDir, claudeCommand(), tools));
+        if (!plan) throw new Error('Claude has no usage numbers right now');
+        return plan;
+      },
+    });
     const saved = await lib.readPlanUsage(account.configDir);
-    offerPlan(k, live.acceptLive(planCache.get(k), live.mergePlans(livePlan, saved, planCache.get(k))));
+    offerPlan(k, live.acceptLive(planCache.get(k), live.mergePlans(livePlan, saved, planCache.get(k), livePlan.fetchedAt), livePlan.fetchedAt));
     liveInfo.set(k, { checking: false, checkedAt: Date.now(), error: null });
   } catch (e) {
     log.warn(`usage check for ${account.label} failed: ${e.message}`);
@@ -862,6 +1211,7 @@ async function checkUsage(account) {
   post();
 }
 
+const USAGE_SHARE_MS = 10 * 1000; // an answer another window got this recently is used as it is
 const AUTO_RETRY_MS = 5 * 60 * 1000; // after a failed check, wait this long
 const AUTO_FRESH_MS = 10 * 1000; // numbers a reply just updated need no check
 
@@ -875,14 +1225,77 @@ const refreshMs = () => Math.min(600, Math.max(15, Number(cfg().get('refreshSeco
  * the shorter of the interval and 15 seconds. A failed check waits 5 minutes.
  */
 function autoRefresh(account, soon) {
-  if (!account || !cfg().get('autoRefresh', true) || !view || !view.visible || !vscode.window.state.focused || !signedIn(account)) return;
+  if (!account || !mayAutoRefresh() || !signedIn(account)) return;
   const k = key(account);
   const info = liveInfo.get(k) || {};
   const plan = planCache.get(k);
   if (Date.now() - ((plan && plan.fetchedAt) || 0) < AUTO_FRESH_MS) return; // a reply just updated it
   const wait = info.error ? AUTO_RETRY_MS : soon ? Math.min(refreshMs(), 15000) : refreshMs();
   if (Date.now() - (info.checkedAt || 0) < wait) return;
-  checkUsage(account);
+  checkUsage(account, true);
+}
+
+/** Every signed-in account, the shown one first. */
+const refreshable = () => [...new Map([selectedAccount(), ...accounts()].filter((a) => a && signedIn(a)).map((a) => [key(a), a])).values()];
+
+let refreshingAll = null; // the run going on now
+let refreshedAllAt = 0; // when this window last finished asking for every account (what the header shows)
+/** Asks for each account, `workers` at a time. Returns false when stopped early (going() said no). */
+async function askAll(queue, workers, going = () => true, automatic = false) {
+  let whole = true;
+  const work = async () => {
+    for (let a = queue.shift(); a; a = queue.shift()) {
+      if (disposed || !going()) {
+        whole = false;
+        return;
+      }
+      await checkUsage(a, automatic);
+    }
+  };
+  try {
+    await Promise.all(Array.from({ length: workers }, work));
+    if (whole) refreshedAllAt = Date.now();
+    return whole;
+  } finally {
+    refreshingAll = null;
+    if (!disposed) post();
+  }
+}
+
+/** Refresh Everything: the usage of every signed-in account, two at a time (each check starts Claude once). */
+async function refreshAllUsage() {
+  if (refreshingAll && !refreshingAll.auto) return;
+  while (refreshingAll) await refreshingAll.done; // an automatic run may have skipped some accounts
+  const queue = refreshable();
+  const total = queue.length;
+  if (!total) return;
+  vscode.window.setStatusBarMessage(`$(sync~spin) Refreshing the usage of ${total} account${total === 1 ? '' : 's'}...`, 8000);
+  refreshingAll = { auto: false };
+  refreshingAll.done = askAll(queue, 2);
+  post();
+  await refreshingAll.done;
+  const failed = accounts().filter((a) => signedIn(a) && (liveInfo.get(key(a)) || {}).error);
+  vscode.window.setStatusBarMessage(failed.length ? `$(warning) Refreshed, except ${failed.map((a) => a.label).join(', ')} (Claude gave no numbers).` : `$(check) Usage of ${total} account${total === 1 ? '' : 's'} refreshed.`, 8000);
+}
+
+const ALL_REFRESH_MS = 5 * 60 * 1000; // every account by itself; each check starts Claude, and its server is rate limited
+const ALL_SKIP_MS = 60 * 1000; // an account asked this recently needs no check
+const mayAutoRefresh = () => Boolean(cfg().get('autoRefresh', true) && view && view.visible && vscode.window.state.focused);
+
+/** Keeps every account fresh without a click, one at a time, on the same conditions as the shown account. */
+function autoRefreshAll() {
+  if (refreshingAll || !mayAutoRefresh()) return;
+  if (Date.now() - refreshedAllAt < Math.max(ALL_REFRESH_MS, refreshMs())) return;
+  if (!accounts().every((a) => statusCache.has(key(a)))) return; // right after a start: not known yet who is signed in
+  const queue = refreshable();
+  if (!queue.length) return;
+  const due = queue.filter((a) => {
+    const info = liveInfo.get(key(a)) || {};
+    return Date.now() - (info.checkedAt || 0) >= (info.error ? AUTO_RETRY_MS : ALL_SKIP_MS);
+  });
+  refreshingAll = { auto: true };
+  refreshingAll.done = askAll(due, 1, mayAutoRefresh, true).catch((e) => log.warn(`automatic refresh: ${e.message}`));
+  post();
 }
 
 /** The account the panel shows and the one in use (the status bar shows it): both stay fresh. */
@@ -891,6 +1304,7 @@ function autoRefreshVisible(soon) {
   autoRefresh(shown, soon);
   const used = accounts().find(isActive);
   if (used && used !== shown) autoRefresh(used, soon);
+  autoRefreshAll();
 }
 
 /** Finds where each chat's folder is now (it may have moved since the chat started). Once per folder. */
@@ -917,9 +1331,22 @@ function post() {
   }, 40);
 }
 
+/**
+ * The view header names the project this window works in: "Kaya AI". (With a single view VS Code puts the
+ * extension's name in front; the Browsers view below keeps the header the project's own.) Several folders:
+ * the first, with "+2" after it. No folder: "Accounts".
+ */
+function updateViewTitle() {
+  if (!view) return;
+  const dirs = workspaceFolders();
+  view.title = dirs.length ? path.basename(dirs[0]) || dirs[0] : 'Accounts';
+  view.description = dirs.length > 1 ? `+${dirs.length - 1}` : undefined;
+}
+
 const panelProvider = {
   resolveWebviewView(webviewView) {
     view = webviewView;
+    updateViewTitle();
     webviewView.webview.options = { enableScripts: true, localResourceRoots: [vscode.Uri.joinPath(ctx.extensionUri, 'media')] };
     webviewView.webview.html = panelHtml(webviewView.webview);
     webviewView.webview.onDidReceiveMessage((msg) => onMessage(msg).catch((e) => vscode.window.showErrorMessage(`Claude Accounts could not finish that: ${e.message}`)));
@@ -946,6 +1373,8 @@ async function onMessage(msg) {
       post(); // draw the new account right away, then save the choice
       autoRefresh(account || selectedAccount(), true);
       return ctx.globalState.update('selected', selectedKey);
+    case 'refreshAll':
+      return refreshAllUsage();
     case 'refreshUsage':
       return checkUsage(account);
     case 'activity':
@@ -986,15 +1415,14 @@ async function onMessage(msg) {
       return vscode.env.openExternal(vscode.Uri.parse(USAGE_URL));
     case 'autoStart': {
       if (!account) return undefined;
-      let list = autoList();
+      const item = { key: key(account), start: Number(msg.start) };
       if (msg.on) {
-        const r = autostart.add(list, { key: key(account), start: Number(msg.start) });
-        list = r.list;
-        if (r.error) vscode.window.showWarningMessage(`That window cannot be scheduled: ${{ past: 'its start time has passed', 'too far ahead': 'it is too far ahead', 'too many': 'there are already too many scheduled' }[r.error] || r.error}.`);
-      } else {
-        list = autostart.remove(list, { key: key(account), start: Number(msg.start) });
+        const r = autostart.add(autoList(), item);
+        if (!r.error) changeAuto((list) => autostart.add(list, item).list);
+        else vscode.window.showWarningMessage(`That window cannot be scheduled: ${{ past: 'its start time has passed', 'too far ahead': 'it is too far ahead' }[r.error] || r.error}.`);
       }
-      await saveAuto(list);
+      markAuto(item, Boolean(msg.on)); // before the removal, so no other window ticks it again in between
+      if (!msg.on) changeAuto((list) => autostart.remove(list, item));
       armAutoStarts();
       return post();
     }
@@ -1014,11 +1442,30 @@ const pending = new Map(); // job key -> { timer, parts }
 const watchers = new Map(); // watch key -> FSWatcher
 const historyRuns = new Map(); // history key -> { again }
 
+/** The sign-in status, asked once for all windows (see once.js), and again when the login file changes. */
+async function readSignIn(account) {
+  const dir = account.configDir;
+  try {
+    return await oneCheck.once({
+      dir: dataDir(),
+      configDir: dir,
+      kind: 'status',
+      maxAgeMs: STATUS_MS - 30 * 1000,
+      stamp: () => oneCheck.loginChangedAt(dir),
+      keep: (s) => !s.error && !s.fromFiles, // a failure in this editor says nothing about the others
+      job: ({ child }) => lib.readStatus(dir, claudeCommand(), undefined, child),
+    });
+  } catch (e) {
+    log.warn(`sign-in check for ${account.label}: ${e.message}`);
+    return statusCache.get(key(account)) || lib.statusFromFiles(dir) || { loggedIn: false, email: '', orgName: '', plan: '', error: e.message };
+  }
+}
+
 async function load(account, parts) {
   const k = key(account);
   const jobs = [];
   if (parts.has('status')) {
-    jobs.push(lib.readStatus(account.configDir, claudeCommand()).then((s) => statusCache.set(k, s)));
+    jobs.push(readSignIn(account).then((s) => statusCache.set(k, s)));
   }
   if (parts.has('plan')) {
     jobs.push(lib.readAccountId(account.configDir).then((id) => accountIds.set(k, id)));
@@ -1051,11 +1498,20 @@ async function archiveModels(account) {
   for (const a of sharing) {
     const acc = usageHistory.accounts[key(a)];
     if (!acc) continue;
-    for (const w of Object.values(acc.windows)) if (w.models === undefined && w.end < closed) pending.push(w);
+    for (const w of Object.values(acc.windows)) if (w.models === undefined && w.end < closed) pending.push({ ...w, key: key(a) });
   }
   if (!pending.length) return;
   const records = await lib.readReplyRecords(lib.historyDir(account.configDir), Math.min(...pending.map((w) => w.start)));
-  for (const w of pending) w.models = history.modelMix(records, w.start, w.end, lib.modelName);
+  for (const w of pending) {
+    // Looked up again: the history may have been refreshed meanwhile. A joined session is stored under its old folder.
+    const models = history.modelMix(records, w.start, w.end, lib.modelName);
+    const ids = rawHistory.ids || {};
+    const stores = [usageHistory.accounts[w.key], ...Object.keys(rawHistory.accounts).filter((k) => k === w.key || (ids[k] && ids[k] === ids[w.key])).map((k) => rawHistory.accounts[k])];
+    for (const acc of stores) {
+      const hit = acc && Object.values(acc.windows).find((x) => Math.abs(x.end - w.end) <= 15 * 60 * 1000);
+      if (hit && hit.models === undefined) hit.models = models;
+    }
+  }
   saveHistorySoon();
 }
 
@@ -1202,18 +1658,139 @@ async function openInClaude(sessionId, newTab = false) {
   }
 }
 
+/**
+ * Points this window, and only this window, at a login folder. The Claude extension runs in the same
+ * extension host and starts every Claude process with this process's environment (its own setting only
+ * overrides it when CLAUDE_CONFIG_DIR is set there), so setting it here is per window. New terminals get it
+ * through this window's terminal environment. Nothing user-wide is written, so other windows keep theirs.
+ */
+function useInThisWindow(dir) {
+  windowDir = dir || '';
+  if (windowDir) process.env[lib.ENV_KEY] = windowDir;
+  else delete process.env[lib.ENV_KEY];
+  const terms = ctx && ctx.environmentVariableCollection;
+  if (!terms) return;
+  if (windowDir) terms.replace(lib.ENV_KEY, windowDir);
+  else terms.delete(lib.ENV_KEY);
+}
+
+const NUDGE = 'CLAUDE_ACCOUNTS_NUDGE';
+const sameJson = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+/**
+ * Makes the Claude extension in this window pick up the new login folder now (its open chats and sidebar).
+ * It looks again only when claudeCode.environmentVariables changes, and acts only when the folder it works out
+ * is different. A marker added and removed at once does that: this window moves over, other windows work out
+ * the same folder as before and stay as they are, and the settings file ends up as it was.
+ */
+async function nudgeClaude() {
+  if (!hasClaudeExtension()) return;
+  const c = vscode.workspace.getConfiguration('claudeCode');
+  const before = (c.inspect('environmentVariables') || {}).globalValue;
+  // Without CLAUDE_CONFIG_DIR as well: written back, it would override this window's account.
+  const list = Array.isArray(before) ? lib.envListWithDir(before, '').filter((e) => !(e && e.name === NUDGE)) : [];
+  nudging += 1; // these writes are ours: not a CLAUDE_CONFIG_DIR to take over
+  try {
+    await c.update('environmentVariables', [...list, { name: NUDGE, value: String(Date.now()) }], vscode.ConfigurationTarget.Global);
+    await c.update('environmentVariables', before === undefined ? undefined : list, vscode.ConfigurationTarget.Global);
+  } catch (e) {
+    log.warn(`could not tell the Claude extension about the switch: ${e.message}`);
+  } finally {
+    nudging -= 1;
+  }
+}
+let nudging = 0;
+
+/**
+ * Older versions kept the account in user-wide settings, which every window shares: a switch in one window
+ * moved all of them and reloaded every open Claude chat everywhere (chats that were loading never opened).
+ * Removes CLAUDE_CONFIG_DIR from those settings; each window keeps its own account instead.
+ */
+async function removeSharedAccountSettings() {
+  let changed = false;
+  if (hasClaudeExtension()) {
+    const c = vscode.workspace.getConfiguration('claudeCode');
+    const list = (c.inspect('environmentVariables') || {}).globalValue;
+    const next = Array.isArray(list) ? lib.envListWithDir(list, '').filter((e) => !(e && e.name === NUDGE)) : list;
+    if (Array.isArray(list) && !sameJson(next, list)) {
+      await c.update('environmentVariables', next.length ? next : undefined, vscode.ConfigurationTarget.Global);
+      changed = true;
+    }
+  }
+  const t = vscode.workspace.getConfiguration('terminal.integrated');
+  const env = (t.inspect(TERMINAL_ENV) || {}).globalValue;
+  if (env && typeof env === 'object' && lib.ENV_KEY in env) {
+    const next = lib.terminalEnvWithDir(env, '');
+    await t.update(TERMINAL_ENV, Object.keys(next).length ? next : undefined, vscode.ConfigurationTarget.Global);
+    changed = true;
+  }
+  if (changed) log.info('moved the account from user-wide settings to this window');
+}
+
+let adoptTimer;
+/**
+ * CLAUDE_CONFIG_DIR set in the user-wide Claude setting (by hand, or by an older version in another window)
+ * would override every window's own account, so it is taken over as this window's account and then removed.
+ * The removal waits a moment so the other windows read it first and take it over too.
+ */
+function adoptGlobalSetting() {
+  if (nudging) return false;
+  const dir = globalSettingDir();
+  if (dir === null) return false;
+  useInThisWindow(dir);
+  ctx.workspaceState.update(WINDOW_KEY, dir);
+  ctx.globalState.update(ACTIVE_KEY, dir);
+  clearTimeout(adoptTimer);
+  adoptTimer = setTimeout(() => removeSharedAccountSettings().catch((e) => log.warn(`settings: ${e.message}`)), 2000);
+  return true;
+}
+
+let listedBefore = false; // this window's account was in the list at the last look
+/**
+ * Another window removed the account this window uses: move this window to the first account in the list,
+ * so its chats do not carry on with an account that is no longer listed (or quietly use another one).
+ */
+function leaveRemovedAccount() {
+  const listed = windowDir !== null && Boolean(findAccount(windowDir));
+  const was = listedBefore;
+  listedBefore = listed;
+  if (!was || listed) return;
+  const next = accounts()[0];
+  if (!next) return;
+  applyAccountSettings(next)
+    .then(() => {
+      listedBefore = true;
+      post();
+      vscode.window.showInformationMessage(`The account this window used was removed from the list, so it now uses ${next.label}.`);
+      log.info(`account removed elsewhere; this window now uses ${next.label}`);
+    })
+    .catch((e) => log.warn(`moving off a removed account: ${e.message}`));
+}
+
+/** The account a window starts with: the one a chat was opened for, else this project's, else the one used last. */
+function startingDir(context) {
+  const exists = (d) => typeof d === 'string' && Boolean(findAccount(d));
+  const p = context.globalState.get(PENDING_KEY);
+  const here = workspaceFolders()[0] ? lib.normalizeDir(workspaceFolders()[0]) : '';
+  if (p && Date.now() - p.at < PENDING_TTL && (!p.folder || p.folder === here) && exists(p.configDir)) return findAccount(p.configDir).configDir;
+  const shared = globalSettingDir();
+  if (shared !== null) return shared;
+  const project = context.workspaceState && context.workspaceState.get(WINDOW_KEY);
+  if (exists(project)) return project;
+  const last = context.globalState.get(ACTIVE_KEY);
+  if (exists(last)) return last;
+  const env = process.env[lib.ENV_KEY] || '';
+  // Nothing remembered: an account of your list, not a login that is not in it.
+  const saved = savedAccounts();
+  return saved.length && !exists(env) ? saved[0].configDir || '' : env;
+}
+
 async function applyAccountSettings(account) {
   const dir = account.configDir || '';
-  await ctx.globalState.update(ACTIVE_KEY, dir);
-  if (hasClaudeExtension()) {
-    // Only with the Claude extension installed: its setting can't be written when it is not registered.
-    const claudeCfg = vscode.workspace.getConfiguration('claudeCode');
-    const nextEnv = lib.envListWithDir(claudeCfg.get('environmentVariables'), dir);
-    await claudeCfg.update('environmentVariables', nextEnv.length ? nextEnv : undefined, vscode.ConfigurationTarget.Global);
-  }
-  const termCfg = vscode.workspace.getConfiguration('terminal.integrated');
-  const nextTerm = lib.terminalEnvWithDir(termCfg.get(TERMINAL_ENV), dir);
-  await termCfg.update(TERMINAL_ENV, Object.keys(nextTerm).length ? nextTerm : undefined, vscode.ConfigurationTarget.Global);
+  useInThisWindow(dir);
+  await ctx.workspaceState.update(WINDOW_KEY, dir);
+  await ctx.globalState.update(ACTIVE_KEY, dir); // a new window starts on the account used last
+  await nudgeClaude();
   selectedKey = key(account);
   await ctx.globalState.update('selected', selectedKey);
 }
@@ -1371,8 +1948,14 @@ async function switchTo(arg) {
   const account = accountFrom(arg);
   if (!account) return;
   if (isActive(account)) {
-    vscode.window.setStatusBarMessage(`$(account) Claude is already using ${account.label}.`, 3000);
-    return;
+    // "In use" clicked: apply it again, whatever happened before, and move any chat in this window that
+    // still runs on another login (one that started before a switch, or before this window set its account).
+    if (signedOut(account)) return signIn(account);
+    await applyAccountSettings(account);
+    post();
+    vscode.window.setStatusBarMessage(`$(account) ${account.label} applied again: chats in this window on another account move over after their current reply.`, 8000);
+    log.info(`applied ${account.label} again in this window`);
+    return moveOpenChatsToActiveAccount().catch((e) => log.warn(`moving open chats: ${e.message}`));
   }
   if (signedOut(account)) {
     const pick = await vscode.window.showWarningMessage(`${account.label} is not signed in yet.`, 'Sign In');
@@ -1386,8 +1969,8 @@ async function switchTo(arg) {
   autoRefresh(account, true);
   autoShareConnectors();
   noteUse('switch');
-  vscode.window.setStatusBarMessage(`$(account) Claude now uses ${account.label}. Open chats move over after their current reply.`, 8000);
-  log.info(`switched to ${account.label}`);
+  vscode.window.setStatusBarMessage(`$(account) This window now uses ${account.label}. Its open chats move over after their current reply; other windows keep their account.`, 8000);
+  log.info(`switched this window to ${account.label}`);
   moveOpenChatsToActiveAccount().catch((e) => log.warn(`moving open chats: ${e.message}`));
 }
 
@@ -1395,9 +1978,12 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 let moving = 0;
 
 /**
- * A Claude chat tab keeps the account it started with. After a switch, each open Claude tab is
- * reopened on the new account once its chat is idle (nothing written for a few seconds): same chat,
- * same place, a fresh Claude process. A message you typed but did not send is not kept.
+ * A Claude chat tab keeps the account its Claude process started with. This looks at the Claude
+ * processes this window started (each one's sessions/<pid>.json says which login folder it uses) and
+ * reopens every tab whose chat runs on another account, once that chat is idle (not replying, not waiting
+ * on you): same chat with its history, same place, a fresh Claude process on this window's account. A tab
+ * with no history yet (a new chat) reopens as a new chat. Chats already on the right account are left
+ * alone. Chats it cannot place for sure are not guessed: you are told instead.
  */
 async function moveOpenChatsToActiveAccount() {
   if (!hasClaudeExtension()) return; // chat tabs move over by themselves on their next message
@@ -1405,36 +1991,55 @@ async function moveOpenChatsToActiveAccount() {
   const isClaudeTab = (t) => t.input && typeof t.input.viewType === 'string' && /claudeVSCodePanel/i.test(t.input.viewType);
   const active = accounts().find(isActive);
   if (!active) return;
-  await loadHistory(active);
+  const [parents] = await Promise.all([lib.processParents(), loadHistory(active)]);
+  if (run !== moving) return;
   const chats = chatsCache.get(histKey(active)) || [];
   const tabs = vscode.window.tabGroups.all.flatMap((g) => g.tabs).filter(isClaudeTab);
-  for (const tab of tabs) {
-    const label = String(tab.label || '').replace(/[.…]+$/, '').trim();
-    const session = label && chats.find((s) => s.title === label || s.title.startsWith(label) || label.startsWith(s.title));
-    if (!session) {
-      log.info(`left Claude tab "${tab.label}" as it is (new chat, or title not matched)`);
-      continue;
-    }
-    for (let i = 0; i < 900; i += 1) {
+  const folders = workspaceFolders().map((f) => lib.normalizeDir(f));
+  const now = Date.now();
+  for (const [pid, at] of closedPids) if (now - at > 2 * 60 * 1000) closedPids.delete(pid);
+  const dirs = [...new Set([...accounts().map((a) => a.configDir || ''), '', process.env[lib.ENV_KEY] || ''])];
+  const running = lib.liveSessions(dirs).filter(
+    (s) => s.entrypoint === 'claude-vscode' && folders.includes(lib.normalizeDir(s.cwd)) && !closedPids.has(s.pid) && lib.startedBy(s.pid, process.pid, parents)
+  );
+  const found = lib.matchTabs(tabs.map((t) => t.label), chats, workspaceFolders()[0] || '');
+  const { moves, unsure } = lib.planChatMoves(found, running, active.configDir);
+  const home = (d) => lib.normalizeDir(d || path.join(os.homedir(), '.claude'));
+  const behind = running.filter((s) => home(s.configDir) !== home(active.configDir) && !moves.some((p) => p && p.reopen === s.sessionId));
+  const count = moves.filter(Boolean).length;
+  log.info(`checked ${tabs.length} Claude tab(s), ${running.length} chat(s) running in this window: ${count} to move to ${active.label}${behind.length ? `, ${behind.length} not placed` : ''}`);
+  if (behind.length) {
+    const on = [...new Set(behind.map((s) => (findAccount(s.configDir) || { label: s.configDir || 'the default login' }).label))].join(', ');
+    log.warn(`${behind.length} chat(s) here still run on ${on} (pids ${behind.map((s) => s.pid).join(', ')}; ${unsure} could not be matched to a tab)`);
+    vscode.window.showWarningMessage(`${behind.length} chat${behind.length === 1 ? '' : 's'} in this window still run${behind.length === 1 ? 's' : ''} on ${on}. Close ${behind.length === 1 ? 'it' : 'them'} and open ${behind.length === 1 ? 'it' : 'them'} again from the chat list to use ${active.label}.`);
+  }
+  if (count) vscode.window.setStatusBarMessage(`$(sync~spin) Moving ${count} open chat${count === 1 ? '' : 's'} to ${active.label}: each reopens once its current reply is done.`, 15000);
+  for (const [i, tab] of tabs.entries()) {
+    if (!moves[i]) continue;
+    const id = moves[i].reopen;
+    const proc = running.find((s) => s.sessionId === id);
+    // Wait while it replies or waits on you (a permission prompt), up to 30 minutes.
+    for (let n = 0; proc && n < 900; n += 1) {
       if (run !== moving) return; // switched again meanwhile
-      let busy = false;
-      try {
-        busy = Date.now() - fs.statSync(session.file).mtimeMs < 5000;
-      } catch {
-        // file gone
-      }
-      if (!busy) break;
+      const status = lib.sessionStatus(proc.configDir, proc.pid);
+      if (!status || status === 'idle') break;
       await sleep(2000);
     }
-    const column = tab.group.viewColumn;
-    const still = vscode.window.tabGroups.all.flatMap((g) => g.tabs).find((t) => t === tab || (isClaudeTab(t) && t.label === tab.label));
+    if (run !== moving) return;
+    const file = lib.chatFile(lib.historyDir(active.configDir), id) || (proc && lib.chatFile(lib.historyDir(proc.configDir), id));
+    const all = vscode.window.tabGroups.all.flatMap((g) => g.tabs);
+    const still = all.find((t) => t === tab) || all.find((t) => isClaudeTab(t) && t.label === tab.label && t.input === tab.input);
     if (!still) continue; // closed meanwhile
+    const column = still.group.viewColumn;
+    if (proc) closedPids.set(proc.pid, Date.now());
     await vscode.window.tabGroups.close(still, true);
     await sleep(300);
-    await vscode.commands.executeCommand(CLAUDE_OPEN, session.id, undefined, column);
-    log.info(`reopened "${session.title}" on ${active.label}`);
+    if (file) await vscode.commands.executeCommand(CLAUDE_OPEN, id, undefined, column);
+    else await vscode.commands.executeCommand(CLAUDE_OPEN, undefined, undefined, column);
+    log.info(file ? `reopened chat ${id} ("${tab.label}") on ${active.label}` : `reopened new chat tab "${tab.label}" on ${active.label}`);
   }
 }
+const closedPids = new Map(); // Claude processes whose tab this window just closed: they may linger a moment
 
 /** Signs an account out (Claude's own `auth logout` for that login folder). Chats, memory and skills stay. */
 async function signOut(arg) {
@@ -1442,20 +2047,26 @@ async function signOut(arg) {
   if (!account) return;
   const ok = await vscode.window.showWarningMessage(
     `Sign out ${account.label}?`,
-    { modal: true, detail: `${isActive(account) ? 'Claude in VS Code is using this account right now, so it will stop working until you sign in again or switch. ' : ''}Chats, memory and skills are kept; you can sign in again any time.` },
+    { modal: true, detail: `${isActive(account) ? 'Claude in this window is using this account right now, so it will stop working here until you sign in again or switch. ' : ''}Other windows that use this account stop too.Chats, memory and skills are kept; you can sign in again any time.` },
     'Sign Out'
   );
   if (ok !== 'Sign Out') return;
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
-  await new Promise((resolve) => {
+  const logout = () => new Promise((resolve) => {
     execFile(claudeCommand(), ['auth', 'logout'], { env, timeout: 30000, windowsHide: true }, (err) => {
       if (err) vscode.window.showErrorMessage(`Could not sign out ${account.label}: ${err.message}`);
       else log.info(`signed out ${account.label}`);
       resolve();
     });
   });
+  try {
+    await oneCheck.exclusive(account.configDir, 'sign out', logout);
+    oneCheck.forget(dataDir(), account.configDir);
+  } catch (e) {
+    vscode.window.showErrorMessage(`Could not sign out ${account.label}: ${e.message}`);
+  }
   planCache.delete(key(account));
   await load(account, new Set(['status', 'plan']));
 }
@@ -1466,12 +2077,19 @@ function signIn(arg) {
   if (account.configDir) fs.mkdirSync(account.configDir, { recursive: true });
   // Claude runs directly in the terminal (no shell), so it works the same in PowerShell, cmd, bash or zsh.
   // `auth login` opens the browser sign-in; the panel notices the new login by itself.
-  claudeTerminal(`Sign in: ${account.label}`, account, ['auth', 'login', '--claudeai']);
+  const { email } = statusCache.get(key(account)) || {};
+  const known = email || (lib.statusFromFiles(account.configDir) || {}).email;
+  claudeTerminal(`Sign in: ${account.label}`, account, ['auth', 'login', '--claudeai', ...(known ? ['--email', known] : [])]);
   vscode.window.setStatusBarMessage(`Sign in to ${account.label} in the browser that opened. The panel updates by itself.`, 15000);
 }
 
 function claudeTerminal(name, account, args, cwd) {
-  const term = vscode.window.createTerminal({ name, cwd, shellPath: claudeCommand(), shellArgs: args, env: { [lib.ENV_KEY]: account.configDir || null } });
+  // strictEnv: this window's terminal environment (its own account) would otherwise replace the account asked
+  // for here, and a sign-in would then write one account's login into another account's folder.
+  const env = { ...process.env };
+  delete env[lib.ENV_KEY];
+  if (account.configDir) env[lib.ENV_KEY] = account.configDir;
+  const term = vscode.window.createTerminal({ name, cwd, shellPath: claudeCommand(), shellArgs: args, env, strictEnv: true });
   term.show();
   return term;
 }
@@ -1640,9 +2258,31 @@ function activate(context) {
   ctx = context;
   log = vscode.window.createOutputChannel('Claude Accounts', { log: true });
   context.subscriptions.push(log);
+  disposed = false;
   log.info(`activated v${context.extension ? context.extension.packageJSON.version : '?'}`);
+  // This window's account, first of all, so the Claude extension starts its chats here on it.
+  const envBefore = lib.normalizeDir(process.env[lib.ENV_KEY]);
+  useInThisWindow(startingDir(context));
+  // Remembered from the first start on, not only after a switch: the next reload keeps this account.
+  if (context.workspaceState && findAccount(windowDir) && (typeof context.workspaceState.get(WINDOW_KEY) !== 'string' || lib.normalizeDir(context.workspaceState.get(WINDOW_KEY)) !== lib.normalizeDir(windowDir))) context.workspaceState.update(WINDOW_KEY, windowDir);
+  const hadShared = globalSettingDir() !== null; // removing it tells the Claude extension by itself
+  removeSharedAccountSettings().catch((e) => log.warn(`settings: ${e.message}`));
+  const claudeExt = vscode.extensions.getExtension('anthropic.claude-code');
+  // The Claude extension started first (a restored chat tab): let it move to this window's account.
+  if (!hadShared && claudeExt && claudeExt.isActive && envBefore !== lib.normalizeDir(windowDir)) nudgeClaude();
+  const startAccount = findAccount(windowDir);
+  log.info(`this window uses ${startAccount ? startAccount.label : windowDir || 'the default login'}`);
+  // A chat tab the Claude extension restored before this ran may have started on another login: move it.
+  // Chats already on this window's account are left alone, so this does nothing in the usual case.
+  if (startAccount) {
+    const startCheck = setTimeout(() => {
+      if (!disposed) moveOpenChatsToActiveAccount().catch((e) => log.warn(`moving open chats: ${e.message}`));
+    }, 10000);
+    context.subscriptions.push({ dispose: () => clearTimeout(startCheck) });
+  }
+  listedBefore = Boolean(startAccount);
   periodId = context.globalState.get('period', '7d');
-  selectedKey = context.globalState.get('selected', '') || lib.normalizeDir(activeDir());
+  selectedKey = startAccount ? key(startAccount) : context.globalState.get('selected', '');
   statusBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
   statusBar.command = 'claudeAccounts.pick';
   autoBar = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 99);
@@ -1683,6 +2323,8 @@ function activate(context) {
     watchAll();
     accounts().forEach((a) => schedule(a, 'plan'));
     oncePerHistory().forEach((a) => schedule(a, 'history'));
+    refreshHistory();
+    syncSettings();
     // Every minute: re-read Claude's saved usage and chats (above), apply any reset, redraw.
     handleResets();
     post();
@@ -1693,6 +2335,7 @@ function activate(context) {
   const refreshTick = setInterval(() => autoRefreshVisible(), 10 * 1000); // checks the interval, so the cadence is refreshSeconds
   const statusTick = setInterval(() => accounts().forEach((a) => schedule(a, 'status')), STATUS_MS);
   const reg = (id, fn) => vscode.commands.registerCommand(id, fn);
+  const browserView = browsers.register({ vscode, log, accounts: () => accounts().filter((a) => a.configDir && !signedOut(a)).map((a) => ({ label: a.label, dir: a.configDir })), home: homeDir, script: () => path.join(dataDir(), 'bin', 'chrome-link.js') });
 
   context.subscriptions.push(
     statusBar,
@@ -1703,6 +2346,14 @@ function activate(context) {
         clearInterval(statusTick);
         clearInterval(refreshTick);
         clearTimeout(resetTimer);
+        clearTimeout(adoptTimer);
+        clearTimeout(sharedWatchTimer);
+        clearTimeout(syncTimer);
+        if (sharedWatch) sharedWatch.close();
+        disposed = true;
+        clearTimeout(autoTimer);
+        clearTimeout(historySaveTimer);
+        if (historyDirty) saveHistory();
         watchers.forEach((w) => w.close());
       },
     },
@@ -1713,8 +2364,13 @@ function activate(context) {
     reg('claudeAccounts.pick', pickAccount),
     reg('claudeAccounts.signIn', signIn),
     reg('claudeAccounts.signOut', signOut),
+    ...browserView.disposables,
+    reg('claudeAccounts.browsersRefresh', browserView.refresh),
+    reg('claudeAccounts.browsersConnect', browserView.connect),
+    reg('claudeAccounts.browsersDisconnect', browserView.disconnect),
     reg('claudeAccounts.newSession', newSession),
-    reg('claudeAccounts.openChat', () => chat.open({})),
+    // The chat icon: a new chat in Claude Code (where you set it to open); our own tab only without that extension.
+    reg('claudeAccounts.openChat', () => (hasClaudeExtension() ? openInClaude(undefined) : chat.open({}))),
     reg('claudeAccounts.openSession', openSession),
     reg('claudeAccounts.resumeInTerminal', resumeInTerminal),
     reg('claudeAccounts.deleteSession', deleteSession),
@@ -1731,7 +2387,7 @@ function activate(context) {
     reg('claudeAccounts.openUsagePage', () => vscode.env.openExternal(vscode.Uri.parse(USAGE_URL))),
     reg('claudeAccounts.refresh', () => {
       loadAll();
-      checkUsage(selectedAccount());
+      refreshAllUsage();
     }),
     reg('claudeAccounts.add', () => addAccount()),
     reg('claudeAccounts.remove', removeAccount),
@@ -1743,15 +2399,27 @@ function activate(context) {
       );
     }),
     vscode.workspace.onDidChangeConfiguration((e) => {
+      if (disposed) return;
       if (e.affectsConfiguration('claudeAccounts.liveUsage') || e.affectsConfiguration(`claudeCode.${RELAY_SETTING}`)) setupRelay();
       if (e.affectsConfiguration('claudeAccounts')) {
+        leaveRemovedAccount();
         watchAll();
+        syncSettings();
+        if (e.affectsConfiguration('claudeAccounts.homeDir')) {
+          watchShared();
+          installChromeCommand();
+        }
+        if (e.affectsConfiguration('claudeAccounts.homeDir') || e.affectsConfiguration('claudeAccounts.accounts')) loadUsageHistory();
         loadAll();
       } else if (e.affectsConfiguration('claudeCode.environmentVariables')) {
+        adoptGlobalSetting();
         post();
       }
     }),
-    vscode.workspace.onDidChangeWorkspaceFolders(() => post()),
+    vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      updateViewTitle();
+      post();
+    }),
     // The Claude extension installed or removed: relay and account setting follow.
     vscode.extensions.onDidChange(() => {
       setupRelay();
@@ -1760,14 +2428,19 @@ function activate(context) {
   );
   updateStatusBar();
   watchAll();
+  importEditorState();
   loadUsageHistory();
+  watchShared();
+  syncSettings();
+  installChromeCommand();
   watchRelayFiles();
   linkAllAccounts();
   loadAll();
   setupRelay();
   setTimeout(() => openPending(), 1500);
   setTimeout(() => runAutoStarts().catch(() => {}), 4000); // missed or due schedules from before a restart
-  setTimeout(autoShareConnectors, 30 * 1000); // connectors added in one account reach the others
+  const shareTimer = setTimeout(autoShareConnectors, 30 * 1000); // connectors added in one account reach the others
+  context.subscriptions.push({ dispose: () => clearTimeout(shareTimer) });
 }
 
 function deactivate() {}

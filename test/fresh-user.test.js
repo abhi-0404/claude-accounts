@@ -27,6 +27,11 @@ function fakeVscode(settings) {
   const uri = (p) => ({ fsPath: p, toString: () => p });
   const disposable = { dispose() {} };
   const vscode = {
+    EventEmitter: class {
+      event() {}
+      fire() {}
+      dispose() {}
+    },
     ConfigurationTarget: { Global: 1 },
     StatusBarAlignment: { Right: 2 },
     QuickPickItemKind: { Separator: -1 },
@@ -56,7 +61,7 @@ function fakeVscode(settings) {
       terminals: [],
       tabGroups: { all: [] },
       createOutputChannel: () => ({ info() {}, warn() {}, error() {}, dispose() {} }),
-      createStatusBarItem: () => ({ show() {}, dispose() {} }),
+      createStatusBarItem: () => ({ show() {}, hide() {}, dispose() {} }),
       registerWebviewViewProvider: (_id, p) => {
         events.provider = p;
         return disposable;
@@ -80,16 +85,23 @@ function fakeVscode(settings) {
   return { vscode, events };
 }
 
+// For the whole process, so work left over from a finished test can never reach the real home folder.
+const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-fresh-home-'));
+process.env.HOME = sandbox;
+process.env.USERPROFILE = sandbox;
+process.env.LOCALAPPDATA = path.join(sandbox, 'AppData', 'Local');
+
 test('a new user sees the default Claude login as one account, and nothing outside Claude Accounts is changed', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-fresh-'));
   const home = path.join(root, 'home');
   const storage = path.join(root, 'storage');
   fs.mkdirSync(home, { recursive: true });
-  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, PATH: process.env.PATH, LOCALAPPDATA: process.env.LOCALAPPDATA };
+  const saved = { HOME: process.env.HOME, USERPROFILE: process.env.USERPROFILE, PATH: process.env.PATH, LOCALAPPDATA: process.env.LOCALAPPDATA, CLAUDE_CONFIG_DIR: process.env.CLAUDE_CONFIG_DIR };
   process.env.HOME = home;
   process.env.USERPROFILE = home;
   process.env.LOCALAPPDATA = path.join(home, 'AppData', 'Local');
   process.env.PATH = path.join(root, 'empty-bin'); // no claude anywhere
+  delete process.env.CLAUDE_CONFIG_DIR; // a new user has no login folder set
 
   const settings = {};
   const { vscode, events } = fakeVscode(settings);
@@ -114,7 +126,10 @@ test('a new user sees the default Claude login as one account, and nothing outsi
   t.after(() => {
     for (const s of subs) s && s.dispose && s.dispose();
     Module._load = load;
-    Object.assign(process.env, saved);
+    for (const [k, v] of Object.entries(saved)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
     try {
       // Windows (or a virus scanner) can hold the copied relay program for a moment: retry, then leave it to Temp cleanup.
       fs.rmSync(root, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
@@ -188,5 +203,6 @@ test('a new user sees the default Claude login as one account, and nothing outsi
   await events.commands.get('claudeAccounts.signIn')({ accountKey: '' });
   const term = events.terminals[events.terminals.length - 1];
   assert.deepEqual(term.shellArgs, ['auth', 'login', '--claudeai']);
-  assert.equal(term.env.CLAUDE_CONFIG_DIR, null, 'default login: no CLAUDE_CONFIG_DIR');
+  assert.equal(term.env.CLAUDE_CONFIG_DIR, undefined, 'default login: no CLAUDE_CONFIG_DIR');
+  assert.equal(term.strictEnv, true, 'the window terminal environment cannot replace the account');
 });

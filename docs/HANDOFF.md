@@ -1,5 +1,187 @@
 # Handoff
 
+## 2026-12-01: 0.18.7, every chat in a window on the window's account
+
+- Bug: the Kiroween 2006 window was switched to Ara MG at 22:29:53, but its empty "Claude Code" tab had started claude.exe at 22:29:38 on Abhishek. The old mover skipped tabs with no saved chat ("left Claude tab as it is"), so that chat kept spending Abhishek.
+- Fix: `moveOpenChatsToActiveAccount` reads `<login folder>/sessions/<pid>.json` (`lib.liveSessions`) to see which account each running Claude really uses. It counts only processes this window started (extension host -> claude-relay.exe -> claude.exe, `lib.processParents` + `lib.startedBy`), waits until the chat's `status` is `idle`, and reopens by id when a transcript exists (`lib.chatFile`), or as a new chat. `lib.planChatMoves` never guesses: new-chat tabs get leftover chats only when the counts match exactly. Otherwise the user gets a warning.
+- "In use" is now a button: clicking it applies the account again and runs the mover. A window also runs the mover once, 10 s after it opens.
+- Reviewed by a second agent: 6 findings, all fixed and tested; the fixes were not reviewed again. Tests: `node --test test/*.test.js`: 257 pass, 1 skipped. (`node --test test/` treats the folder as one file in this Node version and fails.)
+- Packaged `claude-accounts-0.18.7.vsix`, installed in VS Code and Kiro. Left: reload every window, check it in the live panel, commit.
+
+## 2026-12-01: 0.18.6, accounts signed out after sleep
+
+- Pritam and Naitik lost their logins at 08:32 (wake from sleep): `.credentials.json` was left with empty tokens. Every window ran `claude auth status` for every account at once, and that command renews an expired login; a refused renewal empties the file (reproduced with a fake login). The real refusal itself was not logged.
+- `once.js`: one Claude per account at a time (lock in `~/.claude-accounts/locks`), answers shared in `<data>/checks`. Used by the status check, usage check, connectors, auto-start and sign-out. `broker.js` no longer takes a running holder's lock just because the PC slept. `live.js` gives Claude 15 s to close. Open chats and chrome-link take no lock.
+- Reviewed by a second agent: 4 must-fix findings, all fixed and tested; the fixes were not reviewed again. Run the tests: `node --test "test/*.test.js"`.
+- Left: a window running 0.18.4 still checks the old way until it is reloaded. Naitik and Pritam need a sign-in.
+
+## 2026-11-30: 0.18.5, age next to the refresh-all button
+
+- `refreshedAllAt` (per window, in memory) is set when a refresh of all accounts ends; the Accounts header shows its age, the tip lists each account.
+- `autoRefreshAll()`: every 5 minutes, one account at a time, panel visible and window focused; stops when the window loses focus. Not seen in the live panel yet.
+
+## 2026-11-30: 0.18.4, slot lengths and a test leak
+
+- Bell card: each box is (end - start) / 5h long (`slotSizes` in media/panel.js), one scale for all rows; boxes under 4px are drawn 4px.
+- A test run at 16:11 left `~/.claude/agents` and `commands` pointing to a Temp folder (work left over after a test). Links repointed to the shared home; `linkAllAccounts` and `installChromeCommand` stop once the window is closed, and the two tests that activate the extension keep a sandbox home for the whole process.
+- The shared `agents` folder has been empty since 13 Nov (moved to `disabled-2026-11-13`); left alone.
+
+## 2026-11-30: 0.18.3, refresh-all button
+
+- Refresh button before the sort arrows in the Accounts header (`refreshAll` message, `refreshAllUsage()`); it spins until every signed-in account is checked. Installed in VS Code and Kiro; not seen in the live panel yet.
+
+## 2026-11-30: 0.18.2, /chrome faster
+
+- A link asks only the account that has the browser (last seen list in chrome-browsers.json): about 2.0-2.7 s instead of 6.7 s; list of all 8 accounts 4.8 s instead of 7 s; connect and open a site 4.3 s with no model call. Not reviewed by a second agent.
+- The "Claude (MCP)" tab group in Chrome is made by the Claude extension for every session.
+
+## 2026-11-30: 0.18.1, /chrome with a task
+
+- First line is the command, later lines are a task for the chat. Real link made by the user: Abhishek to Kaya (server added to the Abhishek account); Gmail opened in that browser through the link (mail not read). Not tried yet: the tools from a chat in the VS Code panel after a reload.
+
+## 2026-11-30: 0.18.0, /chrome, Browsers view, same in VS Code and Kiro
+
+- **/chrome** (`chrome-link.js`, file written to the shared home's commands): links accounts to browsers, many to many; `browsers.js` is the Browsers view. The server and command run from `claude-accounts-data/bin`. Live test: chats on Abhishek and Naitik each read example.com in both browsers (Kaya's and Abhishek's), about $0.002 each. First link for an account adds the MCP server `browsers` to it: reload the window once.
+- **Header:** with a second view (Browsers) VS Code shows the project name as the view's own header; the line above still says CLAUDE ACCOUNTS.
+- **Same in both editors:** `sync.js` (account list and settings, three-way per editor, record in state.json `settings`). Backups of both settings.json in claude-accounts-history-backup-2026-11-30.
+- **Kiro had no commands** because its window fell back to the default login (window account was only stored on Switch). Fixed; the default login also gets links to the shared commands and agents.
+- **Lost chat:** Kiro chat 956c6814 (D:\work\kaya-ai) was never saved: `~/.claude/projects/d--work-kaya-ai` was a junction to the old D:\.claude-home. 18 dead junctions repaired (list in dead-project-links.json); `repairLink` now does it.
+- **Sam's usage:** a session that ended with no window open was recorded as 0%; fixed (`offerPlan`, `applyResets`). Numbers still on disk were joined into the history (Sam 21 Nov 99%, 29 Nov 16%).
+- Refresh Everything checks every signed-in account. Chat icon opens a new Claude Code chat.
+- Tests: `node --test "test/*.test.js"`: 229 run, 228 pass, 1 skipped. Three Opus reviews (11, 6 and 6 findings), all fixed; the last fixes were not reviewed again. Not tested by hand in the live panel yet.
+
+## 2026-11-30: connect an account to another account's browser by command
+
+- `node scripts/connect-browser.js --as Abhishek --browser Kaya [--test]` (temporary MCP config, nothing saved). Tested with --test: Abhishek -> Kaya, Kaya -> Abhishek and Naitik -> Kaya connect; control Naitik -> Naitik does not. About $0.0015 each. Not tested: the interactive chat, a real page, selecting by browser name.
+- Header prefix: checked in VS Code and Kiro's workbench code: one view is always shown as "container title: view title" unless both are equal, and the container title is fixed in package.json. Waiting for the user's choice.
+
+## 2026-11-30: 0.17.2, a switch moves every open chat
+
+- Cause: after a switch, open Claude tabs are closed and reopened on the new account, found by title. The tab shows the latest message (`last-prompt`), which was never read, so a continued chat was skipped and kept running on the old account. Also, chats of 256 KB-1 MB were never read past 256 KB.
+- Fix: `readSessionMeta` returns `titles` (custom, AI, latest message, first message) and reads the end of every chat; `lib.matchTabs` matches tabs to chats (no chat twice, this project first, newest unused chat of this project as a fallback, new empty tabs left alone). Tests: test/tabs.test.js.
+- Browser brainstorm: only the user's own browsers count. Chrome profiles Default and Profile 11 (both "Abhishek") have the extension, paired with Kaya and Abhishek; Profile 13 is a friend's and is left out.
+
+## 2026-11-30: 0.17.1, project name in the view header
+
+- The project line inside the panel (folder icon, "No folder open") is gone. `updateViewTitle()` sets the view title to the first folder's name, so the header reads "Claude Accounts: Kaya AI" ("+N" for more folders, "Accounts" with no folder). VS Code always shows the container name first.
+- Installed in VS Code and Kiro. Tests: 197 run, 196 pass, 1 skipped.
+
+## 2026-11-30: 0.17.0, one local data folder for VS Code and Kiro
+
+- **Why weeks were missing:** (1) VS Code and Kiro each kept a usage-history.json in their own globalStorage;
+  (2) every window overwrote the whole file with its own copy; (3) history is keyed by login folder, so
+  moving the folders to D: orphaned the older weeks; (4) an unreadable file became an empty one.
+- **Now:** `shared.js` (lock, merge on save, atomic rename, daily .bak, damaged files set aside). Data in
+  `D:\Claude\.claude-home\claude-accounts-data`: usage-history.json, state.json (autoStarts,
+  autoStartsDeclined, reminders), locks. Each editor's older file is read and joined at every start, never changed.
+- `history.mergeStores` (union, idempotent) and `history.fold` (joins old login folders by account id + org,
+  stored in `ids`; the file keeps the original entries).
+- Auto-start message: lean flags, measured 31,070 -> 632 tokens ($0.0033 -> $0.0001), Haiku.
+- Account per window (0.16.0) needs every open window reloaded: 0.15.0 windows still write the account to
+  user-wide settings, which moves all windows.
+- "Browser connected" is the Claude Code extension's own banner (`claudeInChromeDefaultEnabled` is true for
+  Abhishek, Kaya and Pritam), not this extension.
+- Review (Opus): 9 findings, all fixed. Tests: `node --test "test/*.test.js"`: 197 run, 196 pass, 1 skipped.
+- Packaged and installed in VS Code and Kiro; reload every open window of both. Left: look at it in the live panel, commit when happy.
+- Backups of both old files: `D:\Claude\claude-accounts-history-backup-2026-11-30`.
+
+## 2026-11-30: release 0.16.0 (installed, not committed)
+
+- Version 0.16.0: the unreleased work below (auto-start on alert, an account per window, browser broker files) plus a new **project header** above the accounts (folder name of this window, full path on hover; `renderProject()` in media/panel.js, `.project` in panel.css).
+- Tests: `node --test "test/*.test.js"`: 185 pass, 1 skipped. Packaged `claude-accounts-0.16.0.vsix`, installed with `--force` in VS Code and Kiro (default profile and the "Claude Abhishek" test profile).
+- Left: reload open windows to load it; check the header and the auto-ticked slots on an alerted account; commit when happy.
+
+## 2026-11-29: browser_task (step 2) and auto-start on alert
+
+**Browser broker, step 2 (built, tested, not wired into the extension yet)**
+- `broker.js`: lock + first-in-first-out queue per resource, plain files in `~/.claude-accounts/locks/<name>/`.
+  Holder and waiters touch their file every 5 s; a dead pid or 60 s without a touch is taken back.
+- `browser-mcp.js`: stdio MCP server. `browser_task(task, profile?, model?, max_turns?, timeout_minutes?)`
+  waits for the profile lock, runs `claude -p --chrome` (prompt on stdin) with that profile's
+  CLAUDE_CONFIG_DIR, only Chrome tools allowed, and returns status + a 1,500-character answer marked as page
+  data. Status: ok / blocked / error / timeout / cancelled / busy. `browser_status` lists holders and queues.
+- Run: `node browser-mcp.js --profile "personal=D:/Claude/.claude-personal/abhishek|Abhishek" --profile "work=D:/Claude/.claude-kaya|Kaya" --default personal`
+- End-to-end check (29 Nov): a Naitik `claude -p` called browser_task; the run went to Abhishek's login
+  ($0.011 there, $0.009 on Naitik). Chrome itself was closed, so the answer was "not connected"; the
+  loop, lock and accounting all worked. Rerun with Chrome open to see a real page.
+- Left: register it for every account (copy to global storage like the relay, then `mcp add-json`),
+  step 3 (fallback to Kaya when Abhishek is near its limit), step 4 (Browsers card, status bar, Test button),
+  and the direct mode (borrowed `--claude-in-chrome-mcp`, needs the lock around a proxy).
+
+**Review fixes (Opus reviewer, 4 bugs, all fixed with tests):** spawn failure no longer crashes (and
+`claude.cmd` runs through cmd.exe); a stale lock is taken back by rename-and-check, so a live lock is never
+deleted, and `status()` is read-only; a lock stays held while its process or its browsing run (`childPid`)
+lives, even after sleep; the server kills its runs on exit or signal.
+
+**Auto-start on alert**
+- `autostart.fill()` ticks every alert window that has none within half a window and that you did not
+  untick (marked `auto`); while a session runs, auto entries move to its real windows; `decline()` remembers unticks (globalState `autoStartsDeclined`). Runs in `currentState()`.
+  The 8 auto-start limit is gone. Setting: `claudeAccounts.autoStartOnAlert` (default on). Test alerts
+  (Simulate Weekly Alert) are not auto-filled, so they never schedule real messages.
+- Note: `npm test` (`node --test test/`) fails on Node 22 (it treats the folder as one file). Use
+  `node --test "test/*.test.js"`: 186 tests, 185 pass, 1 skipped.
+
+## 2026-11-25: browser experiment (for the planned "browser broker")
+
+**Question:** can one account use Claude in Chrome through another account's extension?
+
+**Result** (each test: one `claude -p` with Haiku, one `tabs_context_mcp` call, total about $0.06):
+- Abhishek and Kaya connect with `--chrome` (each has its own extension). Naitik does not: "logged into
+  claude.ai with the same account as Claude Code". So pairing needs the same account.
+- **Borrowing works:** a Naitik run given an MCP server `claude --claude-in-chrome-mcp` with
+  `CLAUDE_CONFIG_DIR` = Abhishek got all 20 Chrome tools and the extension answered. Control: the same
+  server under Naitik's own login says "not connected". Only the bridge uses Abhishek's login; the model
+  calls (and tokens) stay on Naitik.
+- The extension gives each session its own tab group, so it already keeps sessions apart in the browser.
+
+**Config that worked** (`--mcp-config <file> --strict-mcp-config`):
+`{"mcpServers":{"abhichrome":{"type":"stdio","command":"claude","args":["--claude-in-chrome-mcp"],"env":{"CLAUDE_CONFIG_DIR":"D:/Claude/.claude-personal/abhishek"}}}}`
+- `--claude-in-chrome-mcp` is an internal, undocumented flag (seen in the Claude Code extension); it may
+  change with a Claude Code update. Use forward slashes in the JSON (the shell ate `\\`).
+
+**Next:** design is in the chat: profile routing (personal = Abhishek, work = Kaya, fallback on limit),
+a lock and queue per Chrome, a Browsers card and status bar item, and a token-light `browser_task`.
+
+## 2026-11-25: an account per window, and chats that load after a switch
+
+**The problem**
+- A switch wrote `CLAUDE_CONFIG_DIR` into user-wide settings (`claudeCode.environmentVariables`,
+  `terminal.integrated.env.windows`), which every VS Code window shares. So a switch in one window moved
+  every window, and the Claude Code extension in every window logged "CLAUDE_CONFIG_DIR changed ...
+  refreshing every webview". Chats that were loading were cancelled ("Config cache invalidated",
+  "config invalidated mid-launch" in `%APPDATA%\Code\logs\*\window*\exthost\Anthropic.claude-code`).
+
+**What changed** (`extension.js`)
+- The account lives in each window's extension host: `process.env.CLAUDE_CONFIG_DIR` (the Claude Code
+  extension builds every spawn env as `{...process.env, ...its setting}` and reads it fresh per launch),
+  plus `context.environmentVariableCollection` for new terminals. See `useInThisWindow`.
+- Where a window starts (`startingDir`): a chat opened for this folder (pendingOpen), else a
+  `CLAUDE_CONFIG_DIR` found in the user setting, else this project's last account (workspaceState
+  `windowAccount`), else the last account used anywhere (globalState `activeDir`).
+- `removeSharedAccountSettings` removes the old user-wide values once. `adoptGlobalSetting` takes over a
+  `CLAUDE_CONFIG_DIR` that shows up there again (by hand or from an older version) and removes it after 2 s.
+- `nudgeClaude`: adds and removes a `CLAUDE_ACCOUNTS_NUDGE` marker, so the Claude extension in this window
+  re-reads its folder; other windows work out the same folder and do nothing. Settings end unchanged.
+- `claudeTerminal` uses `strictEnv` with a full env (the window terminal env would otherwise replace the
+  account a sign-in or resume terminal asks for).
+- `leaveRemovedAccount`: if another window removes this window's account, this window moves to the first one.
+- `package.json`: also activates on `onWebviewPanel:claudeVSCodePanel` and the Claude sidebar views, so
+  the window account is set before a restored Claude tab starts.
+
+**Verified**
+- `node --test test/`: 161 tests, 160 pass, 0 fail, 1 skipped. New: `test/window-account.test.js`
+  (6 cases); `test/fresh-user.test.js` now clears an inherited `CLAUDE_CONFIG_DIR`. Reviewer pass done; its findings are fixed and covered by tests.
+- Not yet tried in real VS Code windows (the installed copy is still 0.15.0).
+
+**Left to do**
+- Package and install, reload every window once, then try: window 1 on account A, window 2 on account B,
+  open chats in both, switch in one and check the other keeps its chats and account.
+- Uninstall does not write the last account back to user settings, so after uninstalling, Claude Code
+  goes back to `~/.claude` until `CLAUDE_CONFIG_DIR` is set again.
+
+**How to run**
+- `node --test test/`, then `pnpm dlx @vscode/vsce@3.6.0 package --no-dependencies` and install the .vsix.
+
 ## 2026-11-13: capture tool no longer leaks Edge
 
 **What changed**
