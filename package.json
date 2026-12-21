@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "Claude Accounts",
   "description": "Use several Claude Code accounts in VS Code. Chat in your own tab, watch each account's 5-hour and weekly usage live, switch accounts in one click, and find every chat and project in one panel.",
-  "version": "0.18.8",
+  "version": "0.19.0",
   "publisher": "abhi-0404",
   "license": "MIT",
   "engines": {
@@ -192,6 +192,16 @@
       {
         "command": "claudeAccounts.setupProjectContext",
         "title": "Write Short Project Notes (CLAUDE.md)",
+        "category": "Claude Accounts"
+      },
+      {
+        "command": "claudeAccounts.pairPhone",
+        "title": "Pair Phone",
+        "category": "Claude Accounts"
+      },
+      {
+        "command": "claudeAccounts.unpairPhones",
+        "title": "Unpair All Phones",
         "category": "Claude Accounts"
       }
     ],
@@ -457,6 +467,18 @@
           "scope": "application",
           "default": "haiku",
           "description": "The model that writes the hand-off summary of a chat. The cheapest one is enough; if it cannot take a very long chat, the chat's own model is tried."
+        },
+        "claudeAccounts.phone.enabled": {
+          "type": "boolean",
+          "scope": "application",
+          "default": false,
+          "description": "Serve a page your phone can open (through Tailscale only) to run Claude chats on this laptop with any of your accounts. Turn on with the Pair Phone command."
+        },
+        "claudeAccounts.phone.port": {
+          "type": "number",
+          "scope": "application",
+          "default": 8787,
+          "description": "Port for the phone page."
         }
       }
     }

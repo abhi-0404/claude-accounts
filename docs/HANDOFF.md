@@ -1,5 +1,14 @@
 # Handoff
 
+## 2026-12-15: 0.19.0, phone access
+
+- New `phone.js` (pure Node): `PhoneServer` serves `media/phone.html|js|css` and a JSON API; `PhoneChat` runs one Claude CLI per chat in stream-json mode (same protocol as `chat.js`), keeps events in memory, and the page long-polls `/api/events`. Listens only on 127.0.0.1 and Tailscale IPv4 (100.64.0.0/10), port `claudeAccounts.phone.port` (8787); the port is the one-window lock, other windows retry each minute (`syncPhone` in the tick).
+- Auth: 6-digit pairing code (hash only, 10 min, 5 tries) in `<data>/phone.json`, exchanged once for a 32-byte key sent as `X-Key`. Host header check against DNS rebinding. `Unpair All Phones` clears the key. Page never sees login folders.
+- Per-project account in `phone.json` `projects`; default is `handoff.rank` (most weekly left). Switching a chat restarts Claude on the new account with `--resume`; without a shared home the transcript is copied into that account's projects folder first.
+- Tests: `test/phone.test.js` (11, incl. a fake-Claude end-to-end). Full suite: 280/282 on one run; the failures alternate between two timing tests in `window-account.test.js` that pass alone, with and without this change.
+- Checked in the browser pane at phone size against a fake server: pair, projects, chat, permission prompt, markdown, account switch, reload stays paired.
+- Installed in VS Code and Kiro; not committed. Left: Tailscale on laptop and phone, then a real pairing.
+
 ## 2026-12-04: 0.18.8, idle accounts no longer signed out by the automatic usage check
 
 - Bug: Riya (3 Dec 13:18:09) and Abhishek personal (2 Dec 11:21:23) were signed out right after the PC woke. The automatic usage check started Claude for an account idle for hours; its 8-hour access token had run out, Claude tried to renew it, the server refused, and Claude wrote `.credentials.json` back with empty tokens 0.3-0.6 s after starting.
