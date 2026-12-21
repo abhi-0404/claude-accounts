@@ -412,6 +412,33 @@ test('every account is refreshed by itself while the panel shows, and not when a
   assert.equal((await run(true, false)).refreshedAllAt, 0);
 });
 
+test('automatic checks skip a login whose token ran out and check a fresh one (the sign-outs of 2 and 3 Dec)', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  const cred = (expiresAt) => JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt } });
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), cred(Date.now() - 6 * 3600 * 1000)); // idle for hours
+  fs.writeFileSync(path.join(dirs.b, '.credentials.json'), cred(Date.now() + 6 * 3600 * 1000));
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts, 'claudeAccounts.autoRefresh': true }, globalState: memento() });
+  w.vscode.window.state = { focused: true };
+  let shown;
+  let last = {};
+  const disposable = { dispose() {} };
+  w.events.provider.resolveWebviewView({
+    visible: true,
+    webview: { cspSource: '', asWebviewUri: (u) => u, postMessage: async (m) => { if (m.state) last = m.state; else if (m.type === 'state') last = m; return true; }, onDidReceiveMessage: () => disposable },
+    onDidChangeVisibility: (f) => { shown = f; return disposable; },
+    onDidDispose: () => disposable,
+  });
+  for (const end = Date.now() + 20000; Date.now() < end && !last.refreshedAllAt;) { shown(); await new Promise((r) => setTimeout(r, 100)); }
+  w.close();
+  const byLabel = Object.fromEntries(last.groups.flatMap((g) => g.accounts).map((a) => [a.label, a.live || {}]));
+  assert.ok(last.refreshedAllAt > 0, 'the run over every account still finishes');
+  assert.equal(byLabel.A.idle, 'expired', 'A is shown as idle');
+  assert.ok(!byLabel.A.checkedAt, 'Claude was never started for A');
+  assert.ok(byLabel.B.checkedAt, 'B was checked');
+  assert.ok(!byLabel.B.idle);
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.a, '.credentials.json'), 'utf8')).claudeAiOauth.refreshToken, 'r', 'A keeps its login');
+});
+
 test('a closed window links nothing into the home folder', async (t) => {
   const { root, accounts, base, openWindow } = setup(t);
   const home = path.join(root, 'shared-home');

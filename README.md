@@ -134,6 +134,8 @@ On Windows, usage updates within a second of every Claude reply. The extension s
 
 On macOS and Linux, usage updates whenever Claude saves it, or with the refresh button.
 
+**Idle accounts.** An account you have not used for hours has a run-out login. Starting Claude for it makes Claude renew the login, and if the server refuses, Claude signs the account out. So the automatic checks skip such an account and the panel shows it as idle; press refresh or use the account to renew it. The extension reads only the expiry time from `.credentials.json` (never the tokens). On macOS the login is in the Keychain, so there automatic checks run as before.
+
 ## Troubleshooting
 
 | Problem | What to do |

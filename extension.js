@@ -590,7 +590,10 @@ function sendAutoStart(item) {
       log.info(`auto-start skipped for ${account.label}: ${late}`);
       return resolve();
     }
+    const before = lib.loginState(account.configDir);
+    const startedAt = Date.now();
     return child(execFile(claudeCommand(), autostart.messageArgs(), { env, timeout: 90000, windowsHide: true }, (err) => {
+      noteSignOut(account, before, startedAt, 'scheduled auto-start', true);
       if (err) {
         log.warn(`auto-start for ${account.label} failed: ${err.message}`);
         vscode.window.showWarningMessage(`The auto-start for ${account.label} could not run: ${err.message}`);
@@ -687,7 +690,7 @@ function handleResets() {
     planCache.set(k, plan);
     changed = true;
     log.info(`${a.label}: ${reset.join(' and ')} usage reset`);
-    if (signedIn(a)) setTimeout(() => checkUsage(a), RESET_CONFIRM_MS); // one request per reset
+    if (signedIn(a)) setTimeout(() => checkUsage(a, true), RESET_CONFIRM_MS); // one request per reset; a timer, so never for an idle login
   }
   if (changed) post();
   armResetTimer();
@@ -1185,7 +1188,24 @@ async function checkUsage(account, automatic) {
   const k = key(account);
   const info = liveInfo.get(k) || { checking: false, checkedAt: 0, error: null };
   if (info.checking) return;
-  liveInfo.set(k, { ...info, checking: true });
+  const before = lib.loginState(account.configDir);
+  if (automatic) {
+    // Never let a background check be what makes Claude renew an idle login (see lib.autoCheckBlock).
+    const idle = lib.autoCheckBlock(before);
+    if (idle === 'busy') return; // Claude is rewriting the login right now: try on the next turn
+    if (idle) {
+      if (info.idle !== idle) {
+        log.info(`usage check for ${account.label} skipped: ${idle === 'expired' ? `idle login, access token ran out at ${new Date(before.expiresAt).toISOString()}` : 'the login holds no tokens'}`);
+        liveInfo.set(k, { ...info, idle, error: null }); // an older failure says nothing now
+        if (idle === 'empty') load(account, new Set(['status'])).then(post, () => {}); // show it signed out
+        post();
+      }
+      return;
+    }
+  }
+  const startedAt = Date.now();
+  let ranHere = false; // false when another window's fresh answer was used
+  liveInfo.set(k, { ...info, checking: true, idle: '' });
   post();
   try {
     const livePlan = await oneCheck.once({
@@ -1196,6 +1216,7 @@ async function checkUsage(account, automatic) {
       errorAgeMs: automatic ? AUTO_RETRY_MS : USAGE_SHARE_MS,
       keepError: (m) => !/^could not start Claude/.test(m),
       job: async (tools) => {
+        ranHere = true;
         const plan = live.planFromLive(await live.fetchUsageOnce(account.configDir, claudeCommand(), tools));
         if (!plan) throw new Error('Claude has no usage numbers right now');
         return plan;
@@ -1208,7 +1229,22 @@ async function checkUsage(account, automatic) {
     log.warn(`usage check for ${account.label} failed: ${e.message}`);
     liveInfo.set(k, { checking: false, checkedAt: Date.now(), error: e.message });
   }
+  noteSignOut(account, before, startedAt, `${automatic ? 'automatic' : 'manual'} usage check`, ranHere);
   post();
+}
+
+/**
+ * If the login lost its tokens while something we started ran (a usage check, an auto-start), says so in
+ * the log with what is known (when the token ran out, when it started, whether this window started Claude),
+ * so the next case shows its cause, and re-reads the sign-in so the panel shows the account as signed out.
+ */
+function noteSignOut(account, before, startedAt, what, ranHere) {
+  const after = lib.loginState(account.configDir);
+  if (!before || before.unreadable || !before.hasTokens || !after || after.unreadable || after.hasTokens) return;
+  const ran = before.expiresAt ? `access token ${before.expiresAt <= startedAt ? 'had run out' : 'was due to run out'} at ${new Date(before.expiresAt).toISOString()}` : 'no expiry recorded';
+  const who = ranHere ? "this window's Claude (pid " + process.pid + " extension host) most likely had its renewal refused, and Claude empties the login then" : 'this window did not start Claude for it (another window or chat did, or the user signed out)';
+  log.warn(`${account.label} lost its login during a ${what} started ${new Date(startedAt).toISOString()}: ${ran}; ${who}.`);
+  load(account, new Set(['status'])).then(post, () => {});
 }
 
 const USAGE_SHARE_MS = 10 * 1000; // an answer another window got this recently is used as it is
