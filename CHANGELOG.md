@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.19.0
+
+- Phone access: run **Claude Accounts: Pair Phone**, open the address it shows on your phone and type the 6-digit code. The phone stays paired. It never signs in to Claude: every chat runs on the laptop, with the account you pick.
+- Each project remembers its account. A new project starts on the signed-in account with the most weekly limit left. One tap moves a chat to another account; the same conversation continues there.
+- Permission prompts show on the phone with Allow, Always and Deny. When an account runs out of limit, the chat says so and you pick another.
+- The page listens only on this PC and on Tailscale (your private network), never on the local Wi-Fi or the internet, and every request needs the paired key. **Unpair All Phones** locks every phone out. Off until you pair (`claudeAccounts.phone.enabled`).
+
 ## 0.18.8
 
 - An account you have not used for hours is no longer signed out by the automatic usage check. Its login had run out, so the check made Claude renew it in the background; when the server refused, Claude emptied the login. Automatic checks now skip a login that has run out (or is about to) and the panel shows it as idle. Pressing refresh, or using the account, renews it as before.

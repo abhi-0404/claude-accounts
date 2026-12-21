@@ -8,7 +8,7 @@ const crypto = require('crypto');
 const { execFile } = require('child_process');
 const lib = require('./lib');
 const live = require('./live');
-const { buildState } = require('./state');
+const { buildState, folderPath: stateFolderPath } = require('./state');
 const history = require('./history');
 const chat = require('./chat');
 
@@ -32,6 +32,7 @@ const remind = require('./remind');
 const orgs = require('./orgs');
 const connectors = require('./connectors');
 const projectContext = require('./context');
+const phone = require('./phone');
 
 const statusCache = new Map(); // account key -> claude auth status
 const planCache = new Map(); // account key -> plan usage
@@ -2365,6 +2366,7 @@ function activate(context) {
     handleResets();
     post();
     autoRefreshVisible();
+    syncPhone().catch((e) => log.warn(`phone: ${e.message}`));
     if (autostart.due(autoList()).length || autostart.missed(autoList()).length) runAutoStarts().catch(() => {});
     else armAutoStarts();
   }, TICK_MS);
@@ -2426,6 +2428,8 @@ function activate(context) {
       refreshAllUsage();
     }),
     reg('claudeAccounts.add', () => addAccount()),
+    reg('claudeAccounts.pairPhone', pairPhone),
+    reg('claudeAccounts.unpairPhones', unpairPhones),
     reg('claudeAccounts.remove', removeAccount),
     reg('claudeAccounts.toggleLiveUsage', async () => {
       const on = cfg().get('liveUsage', true);
@@ -2446,6 +2450,10 @@ function activate(context) {
           installChromeCommand();
         }
         if (e.affectsConfiguration('claudeAccounts.homeDir') || e.affectsConfiguration('claudeAccounts.accounts')) loadUsageHistory();
+        if (e.affectsConfiguration('claudeAccounts.phone')) {
+          if (phoneServer && e.affectsConfiguration('claudeAccounts.phone.port')) phoneServer.stop();
+          syncPhone().catch((err) => log.warn(`phone: ${err.message}`));
+        }
         loadAll();
       } else if (e.affectsConfiguration('claudeCode.environmentVariables')) {
         adoptGlobalSetting();
@@ -2474,11 +2482,121 @@ function activate(context) {
   loadAll();
   setupRelay();
   setTimeout(() => openPending(), 1500);
+  const phoneTimer = setTimeout(() => syncPhone().catch((e) => log.warn(`phone: ${e.message}`)), 3000);
+  context.subscriptions.push({ dispose: () => clearTimeout(phoneTimer) }, { dispose: () => phoneServer && phoneServer.stop() });
   setTimeout(() => runAutoStarts().catch(() => {}), 4000); // missed or due schedules from before a restart
   const shareTimer = setTimeout(autoShareConnectors, 30 * 1000); // connectors added in one account reach the others
   context.subscriptions.push({ dispose: () => clearTimeout(shareTimer) });
 }
 
-function deactivate() {}
+// ---------- Phone access ----------
+
+let phoneServer = null;
+
+/** Every chat this PC knows, once each, with its folder as it is now (for the phone page). */
+function phoneSessions() {
+  const resolved = new Map([...folderCache].filter(([, v]) => v));
+  const seen = new Set();
+  const out = [];
+  for (const list of chatsCache.values()) {
+    for (const s of list || []) {
+      if (!s || seen.has(s.id)) continue;
+      seen.add(s.id);
+      const cwd = s.cwd ? stateFolderPath(s, resolved) : '';
+      out.push({ id: s.id, title: s.title, cwd, mtimeMs: s.mtimeMs });
+    }
+  }
+  return out;
+}
+
+/** Accounts with their usage, for the phone page and for picking a project's account. */
+function phoneAccounts() {
+  return accounts().map((a) => {
+    const p = planCache.get(key(a));
+    return {
+      key: key(a),
+      label: a.label,
+      configDir: a.configDir,
+      signedIn: !signedOut(a),
+      sessionPercent: p && p.session ? p.session.percent : NaN,
+      sessionResetsAt: p && p.session ? p.session.resetsAt : null,
+      weeklyPercent: p && p.weekly ? p.weekly.percent : NaN,
+      weeklyResetsAt: p && p.weekly ? p.weekly.resetsAt : null,
+    };
+  });
+}
+
+/** Starts or stops serving the phone page to match the setting; a window that cannot (another serves) tries again next minute. */
+async function syncPhone() {
+  const on = cfg().get('phone.enabled', false);
+  if (!on) {
+    if (phoneServer) {
+      phoneServer.stop();
+      log.info('phone: stopped');
+    }
+    phoneServer = null;
+    return null;
+  }
+  if (!phoneServer) {
+    phoneServer = new phone.PhoneServer({
+      log,
+      claudeCommand,
+      accounts: phoneAccounts,
+      sessions: phoneSessions,
+      storeFile: () => path.join(dataDir(), 'phone.json'),
+      mediaDir: path.join(ctx.extensionPath, 'media'),
+      port: () => Number(cfg().get('phone.port', phone.DEFAULT_PORT)) || phone.DEFAULT_PORT,
+      onUsage: (account, event) => {
+        const a = account && accounts().find((x) => key(x) === account.key);
+        if (!a) return;
+        offerPlan(key(a), live.planFromEvent({ at: Date.now(), event }, planCache.get(key(a))));
+        post();
+      },
+      onChatChanged: () => oncePerHistory().forEach((a) => schedule(a, 'history')),
+    });
+  }
+  const st = phoneServer.status();
+  // Tailscale came up after we started: listen there too.
+  if (st.serving && st.reason === 'no-tailscale' && phone.tailscaleAddresses().length) phoneServer.stop();
+  return phoneServer.start();
+}
+
+/** Pair Phone: turns phone access on if needed and shows a 6-digit code plus the address to open. */
+async function pairPhone() {
+  if (!cfg().get('phone.enabled', false)) {
+    const ok = await vscode.window.showInformationMessage(
+      'Phone access lets your phone run Claude chats on this laptop, on any of your accounts. It is reachable only through Tailscale (your private network) and only by a paired phone. Turn it on?',
+      { modal: true },
+      'Turn On'
+    );
+    if (ok !== 'Turn On') return;
+    await cfg().update('phone.enabled', true, vscode.ConfigurationTarget.Global);
+  }
+  const st = (await syncPhone()) || { serving: false, reason: 'off', urls: [] };
+  const port = Number(cfg().get('phone.port', phone.DEFAULT_PORT)) || phone.DEFAULT_PORT;
+  const ts = phone.tailscaleAddresses();
+  const code = phoneServer.pairingCode();
+  const name = os.hostname().toLowerCase();
+  const where = ts.length
+    ? `On your phone (Tailscale on), open:\n  http://${name}:${port}\nor\n  http://${ts[0]}:${port}`
+    : 'Tailscale is not running on this laptop, so the phone cannot reach it yet. Install Tailscale here and on the phone, sign in to the same account on both, then run Pair Phone again.';
+  const serving = st.serving || st.reason === 'elsewhere' ? '' : `\n\nThe page could not start: ${st.reason}.`;
+  const pick = await vscode.window.showInformationMessage(`Pairing code: ${code}\n\n${where}\n\nType the code on that page. It works for 10 minutes.${serving}`, { modal: true }, 'Copy Address');
+  if (pick === 'Copy Address' && ts.length) await vscode.env.clipboard.writeText(`http://${name}:${port}`);
+}
+
+async function unpairPhones() {
+  const ok = await vscode.window.showWarningMessage('Unpair every phone? Each one must pair again with a new code.', { modal: true }, 'Unpair');
+  if (ok !== 'Unpair') return;
+  const tmp =
+    phoneServer ||
+    new phone.PhoneServer({ log, storeFile: () => path.join(dataDir(), 'phone.json'), accounts: () => [], sessions: () => [], port: () => 0, mediaDir: '' });
+  tmp.unpairAll();
+  vscode.window.showInformationMessage('Every phone is unpaired.');
+}
+
+function deactivate() {
+  if (phoneServer) phoneServer.stop();
+}
 
 module.exports = { activate, deactivate };
