@@ -494,3 +494,19 @@ test('the chart explains grey bars, marks rises, and the weekly line is announce
   assert.match(css, /i\.ot \{ background: var\(--others\); border-radius/);
   assert.match(css, /path\.oth \{ stroke: var\(--others\); stroke-width: 2px/);
 });
+
+test('time left: the session pill shows hours and minutes, the week keeps whole units', () => {
+  const pick = (name, end) => panelSrc.slice(panelSrc.indexOf(name), panelSrc.indexOf(end));
+  const leftText = new Function(`${pick('function minsUntil', '/** "Resets in')}; ${panelSrc.slice(panelSrc.indexOf('function leftText'), panelSrc.lastIndexOf('/**', panelSrc.indexOf('How a meter is cut')))}; return leftText;`)();
+  const at = (ms) => new Date(Date.now() + ms).toISOString();
+  const H = 36e5, M = 6e4;
+  assert.equal(leftText(at(10 * M - 500), true), '10 min left');
+  assert.equal(leftText(at(3 * H + 20 * M - 500), true), '3h 20m left');
+  assert.equal(leftText(at(2 * H + 500), true), '2h 1m left');
+  assert.equal(leftText(at(4 * H + 59 * M + 30e3), true), '5h left');
+  assert.equal(leftText(at(3 * H + 20 * M - 500)), '3h left');
+  assert.equal(leftText(at(-M), true), '');
+  const m = pick('function meter(', '/** "in 3h 20m"');
+  assert.match(m, /kind === 'weekly' \|\| fine/);
+  assert.match(fs.readFileSync(path.join(root0, 'media/panel.css'), 'utf8'), /\.left-pill:empty \{ display: none; \}/);
+});

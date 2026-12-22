@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.26.0
+
+- The Session meter shows the time left next to its reset time, like the Week meter: "resets 23:00" with a "10 min left" or "3h 20m left" pill that counts down on its own and hides when the session has reset.
+
 ## 0.25.0
 
 - Refresh all shows its progress. While it runs, the header shows a spinner and "3/10", and each account row has a small mark: a dim dot while it waits, a spinning icon while it is asked, a check mark (fades after 3 seconds) when done, a warning icon when it failed (hover for the reason). Automatic refreshes stay quiet, except the spinning icon on the account being asked.
