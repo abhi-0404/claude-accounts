@@ -263,4 +263,19 @@ function roll(list, accounts, declined = [], now = Date.now()) {
 /** After sending, ask for usage a few times: the new window shows up on Claude's side after a short delay. */
 const CONFIRM_DELAYS_MS = [5000, 20000, 60000, 180000];
 
-module.exports = { answerError, roll, windowEnd, weeklyFull, RETRY_AFTER_FAIL_MS, RETRY_TRANSIENT_MS, PENDING_MS, claim, CONFIRM_DELAYS_MS, FIRE_DELAY_MS, normalize, SAME_WINDOW_MS, GRACE_MS, CATCH_UP_MS, MAX_AHEAD_MS, FIVE_H, messageArgs, add, join, fill, decline, remove, due, missed, late, pickDue, reflow, next, skipReason };
+/**
+ * The log of auto-start messages sent from this PC, per account, for the last 7 days (they leave no transcript,
+ * so attribution.js counts them as this PC's use). Returns a new log.
+ */
+function addSend(log, key, at, now = at) {
+  const cut = now - 7 * 24 * 3600 * 1000;
+  const out = {};
+  for (const [k, list] of Object.entries(log || {})) {
+    const kept = (Array.isArray(list) ? list : []).filter((t) => Number.isFinite(t) && t >= cut);
+    if (kept.length) out[k] = kept;
+  }
+  out[key] = [...(out[key] || []), at].slice(-100);
+  return out;
+}
+
+module.exports = { addSend, answerError, roll, windowEnd, weeklyFull, RETRY_AFTER_FAIL_MS, RETRY_TRANSIENT_MS, PENDING_MS, claim, CONFIRM_DELAYS_MS, FIRE_DELAY_MS, normalize, SAME_WINDOW_MS, GRACE_MS, CATCH_UP_MS, MAX_AHEAD_MS, FIVE_H, messageArgs, add, join, fill, decline, remove, due, missed, late, pickDue, reflow, next, skipReason };

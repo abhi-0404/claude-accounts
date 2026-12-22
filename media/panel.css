@@ -13,6 +13,7 @@
   --fill: color-mix(in srgb, var(--vscode-foreground) 70%, transparent);
   --warn: var(--accent);
   --err: var(--vscode-errorForeground, #f14c4c);
+  --others: var(--vscode-terminal-ansiBrightCyan, #3fc5e8); /* used by others: the same cyan in meters and chart */
   --ok: var(--accent);
   --pad: 14px;
 }
@@ -262,6 +263,14 @@ button.badge:hover { background: color-mix(in srgb, var(--ok) 28%, transparent);
 .meter.warn .pct { color: var(--warn); }
 .meter.full .bar i { background: var(--err); }
 .meter.full .pct { color: var(--err); }
+/* Usage by others: the bar splits into your part (the fill color) and a second color for the rest. */
+.bar.split { display: flex; }
+.bar.split i { border-radius: 0; flex: none; }
+.meter .bar i.others, .meter.warn .bar i.others, .meter.full .bar i.others { background: var(--others); }
+.split-tag { flex: none; display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-size: 11px; color: var(--muted); }
+.split-tag i { width: 6px; height: 6px; border-radius: 50%; background: var(--others); }
+.meter-top .split-tag + .pct { margin-left: 0; }
+.meter-top .left-pill + .split-tag { margin-left: 8px; }
 .meter-foot { margin-top: 5px; font-size: 12px; color: var(--muted); }
 
 /* Segmented control (This folder / All, 5h / 7d / All). */
@@ -893,3 +902,20 @@ button.tl-box.armed:hover, button.tl-box.armed:focus-visible { background: var(-
 
 /* Accounts header: when every account was last refreshed, as in the Usage header */
 .group-head .age { flex: none; font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; margin-right: 1px; text-transform: none; letter-spacing: 0; font-weight: 400; }
+
+/* History chart split: session bars stack me (accent) under others (cyan); the weekly line shows others' rises in cyan. */
+body.vscode-light, body.vscode-high-contrast-light { --others: var(--vscode-terminal-ansiCyan, #0f8aa6); }
+.sbar.split, .sbar.split:hover, .sbar.split.hot, .sbar.split.current, .sbar.split.current:hover { background: none; display: flex; flex-direction: column-reverse; opacity: 1; box-shadow: none; }
+.sbar.split > i { display: block; flex: none; width: 100%; box-shadow: inset 1px 0 0 var(--vscode-sideBar-background, #1e1e1e); }
+.sbar.split > i.me { background: var(--accent); opacity: 0.55; }
+.sbar.split.current > i.me { background: var(--link); opacity: 0.85; }
+.sbar.split:hover > i.me, .sbar.split.hot > i.me { opacity: 1; }
+.sbar.split > i.ot { background: var(--others); border-radius: 2px 2px 0 0; }
+.sbar.split > i:only-child { border-radius: 2px 2px 0 0; }
+/* Others parts of the weekly line: the same smooth curve, same width, only the colour changes. */
+.plot.sessions svg path.oth { stroke: var(--others); stroke-width: 2px; }
+.legend span.lg-split { display: inline; color: var(--muted); white-space: nowrap; }
+.legend .lg-dash { display: inline-block; width: 9px; height: 2px; border-radius: 1px; background: var(--accent); vertical-align: middle; margin: 0 2px 0 1px; }
+.legend .lg-dash.ot, .legend .lg-stack b.ot { background: var(--others); }
+.legend .lg-stack { display: inline-flex; flex-direction: column-reverse; width: 6px; height: 9px; border-radius: 1px; overflow: hidden; }
+.legend .lg-stack b { display: block; flex: 1; background: var(--accent); }

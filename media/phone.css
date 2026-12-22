@@ -9,6 +9,7 @@
   --ok: #6fbf73;
   --warn: #e0b050;
   --bad: #e06c5c;
+  --others: #3fc5e8;
   color-scheme: dark;
 }
 * { box-sizing: border-box; }
@@ -35,6 +36,11 @@ h2 { font-size: 13px; text-transform: uppercase; letter-spacing: .06em; color: v
 .bar > i { display: block; height: 100%; background: var(--ok); }
 .bar > i.mid { background: var(--warn); }
 .bar > i.high { background: var(--bad); }
+.bar.split { display: flex; }
+.bar.split > i { flex: none; }
+.bar > i.others { background: var(--others); }
+.others-tag { display: inline-flex; align-items: center; gap: 4px; margin-left: 6px; }
+.others-tag > i { width: 6px; height: 6px; border-radius: 50%; background: var(--others); }
 .small { font-size: 12px; color: var(--muted); }
 .out { opacity: .55; }
 .primary { background: var(--accent); color: #fff; border: 0; border-radius: 10px; padding: 12px 16px; font-weight: 600; width: 100%; margin: 4px 0 12px; }

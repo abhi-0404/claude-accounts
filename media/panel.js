@@ -374,7 +374,7 @@
   const dayTime = (ms) => atMinute(ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 
 
-  let chartModel = null; // what the chart shows, for the mouse tracker: { start, span, segs: [{ c (curve), lineStart, lineEnd }] }
+  let chartModel = null; // what the chart shows, for the mouse tracker: { start, span, segs: [{ c (curve), lineStart, lineEnd }], rises (times others raised the line), from }
 
   /** Mouse over the chart: the weekly line if the mouse is on it, else the session bar under it, else nothing. */
   function track(e) {
@@ -419,7 +419,15 @@
     tr.style.left = `${frac * 100}%`;
     tr.firstElementChild.style.bottom = `${clamp(v)}%`;
     const rounded = Math.round(v * 10) / 10;
-    const text = [`${fmtDay(t)} · ${shortTime(t)}`, `Week used|${rounded}%`, `Week left|${Math.round((100 - rounded) * 10) / 10}%`].join('\n');
+    const rows = [`${fmtDay(t)} · ${shortTime(t)}`, `Week used|${rounded}%`, `Week left|${Math.round((100 - rounded) * 10) / 10}%`];
+    if (m.rises) {
+      // Who caused the latest rise at or before this point (only where local activity is known).
+      let rise = null;
+      for (let i = 1; i < seg.c.P.length && seg.c.P[i].t <= t; i += 1) if (seg.c.P[i].v > seg.c.P[i - 1].v) rise = seg.c.P[i].t;
+      if (rise != null && m.rises.has(rise)) rows.push('Last rise by|others');
+      else if (rise != null && m.mine && m.mine.has(rise)) rows.push('Last rise by|me (this PC)'); // a rise that was not judged shows no row
+    }
+    const text = rows.join('\n');
     const y = yOf(v);
     showTip({ dataset: { tip: text }, getBoundingClientRect: () => ({ left: e.clientX, top: y - 6, bottom: y + 10, width: 0, height: 16 }) });
     return true;
@@ -606,6 +614,46 @@
     return d;
   }
 
+  const SPLIT_NOTE = 'Estimated from when this PC was active. Others also includes your own claude.ai web or phone app use.';
+
+  /** SVG path of the curve between its points i0 and i1 (a run of one color). */
+  function curveRunPath(c, X, Y, i0, i1) {
+    const { P, m } = c;
+    const f = (n) => Math.round(n * 100) / 100;
+    let d = `M${f(X(P[i0].t))} ${f(Y(P[i0].v))}`;
+    for (let i = i0; i < i1; i += 1) {
+      const h = P[i + 1].t - P[i].t;
+      d += `C${f(X(P[i].t + h / 3))} ${f(Y(P[i].v + (m[i] * h) / 3))} ${f(X(P[i + 1].t - h / 3))} ${f(Y(P[i + 1].v - (m[i + 1] * h) / 3))} ${f(X(P[i + 1].t))} ${f(Y(P[i + 1].v))}`;
+    }
+    return d;
+  }
+
+  /**
+   * One session bar split into "me" (this PC) and "others", from the attribution of that window, or null when the
+   * window is not covered by local activity (older than it, or without readings). Whole numbers add up to the peak.
+   */
+  function barSplit(q, at) {
+    if (!at || !(q.start >= at.from)) return null;
+    const r = (at.slots || []).find((x) => x[0] === q.start);
+    if (!r) return null;
+    const me = Math.max(0, Math.round(r[1]));
+    const ot = Math.max(0, Math.round(r[1] + r[2]) - me);
+    const total = r[1] + r[2];
+    return { me, ot, meShare: ot === 0 || !(total > 0) ? 100 : (r[1] / total) * 100 }; // no sliver of the other color for a rounded-away part
+  }
+
+  /** Time ranges of the weekly line that others raised: runs of curve points [i0, i1] (indexes into c.P). */
+  function otherRuns(P, rises, from) {
+    const runs = [];
+    for (let i = 1; i < P.length; i += 1) {
+      if (!(P[i].t >= from) || !rises.has(P[i].t)) continue;
+      const last = runs[runs.length - 1];
+      if (last && last[1] === i - 1) last[1] = i;
+      else runs.push([i - 1, i]);
+    }
+    return runs;
+  }
+
   /** The weekly-limit points of one cycle (reset to reset): 0% at the reset, each recorded value, and now when it is the current cycle. */
   function cyclePoints(series, cs, ce, now, isCurrent, cur) {
     const inCycle = series.weekly.filter((p) => p.at >= cs && p.at < ce && p.at <= now).sort((p, q) => p.at - q.at);
@@ -770,18 +818,32 @@
     }
     if (now > start && now < end) marks += `<div class="mark now" style="left:${x(now)}%"></div><div class="future" style="left:${x(now)}%"></div>`;
 
+    // Who used what: only when someone else used this account in the range shown (otherwise the chart is as before).
+    const at = w.attrib || null;
+    const rises = new Set(at ? at.rises : []); // times the weekly number rose by others' use
+    const mineRises = new Set(at ? at.mine || [] : []); // and by this PC's use (the rest are not judged)
+    // Rises by others that fall on a point of the drawn line, inside the range shown.
+    const drawnRises = [];
+    if (at) for (const c of cycles) for (let i = 1; i < c.P.length; i += 1) if (c.P[i].t >= Math.max(start, at.from) && c.P[i].t < end && rises.has(c.P[i].t)) drawnRises.push(c.P[i]);
+    const showSplit = Boolean(at) && (slots.some((q) => { const b = barSplit(q, at); return b && b.ot >= 1; }) || drawnRises.length > 0);
+
     // Behind: each 5-hour session where it happened; height = how much of it was used.
     const bars = slots
       .map((q) => {
         const cp = now >= q.start && now < q.end;
-        const spoken = `${shortTime(q.start)} to ${shortTime(q.end)}, ${fmtDay(q.start)}, session used ${q.peak}%`;
+        const bs = showSplit ? barSplit(q, at) : null;
+        const spoken = `${shortTime(q.start)} to ${shortTime(q.end)}, ${fmtDay(q.start)}, session used ${q.peak}%${bs ? `, me ${bs.me}%, others ${bs.ot}%` : ''}`;
         const tip = [
           `${fmtDay(q.start)} · ${shortTime(q.start)} to ${shortTime(q.end)}${cp ? ' · now' : ''}`,
           `Session used|${q.peak}%`,
+          bs ? `Me (this PC)|${bs.me}%` : '',
+          bs ? `Others|${bs.ot}%` : '',
+          showSplit && !bs ? (q.start < at.from ? 'Not split: no local history this far back' : 'Not split: no usage readings in this session') : '',
           `Session left|${Math.max(0, 100 - q.peak)}%`,
           q.weeklyUsed ? `Added to week|+${q.weeklyUsed}%` : '',
         ].filter(Boolean).join('\n');
-        return `<div class="sbar ${cp ? 'current' : ''}" role="img" aria-label="${esc(spoken)}" data-tip="${esc(tip)}" style="left:${x(q.start)}%;width:${x(q.end) - x(q.start)}%;height:${Math.max(3, clamp(q.peak))}%"></div>`;
+        const inner = bs ? `<i class="me" style="height:${Math.round(bs.meShare * 10) / 10}%"></i>${bs.meShare < 100 ? `<i class="ot" style="height:${Math.round((100 - bs.meShare) * 10) / 10}%"></i>` : ''}` : '';
+        return `<div class="sbar ${cp ? 'current' : ''}${bs ? ' split' : ''}" role="img" aria-label="${esc(spoken)}" data-tip="${esc(tip)}" style="left:${x(q.start)}%;width:${x(q.end) - x(q.start)}%;height:${Math.max(3, clamp(q.peak))}%">${inner}</div>`;
       })
       .join('');
     const sessionsPlot = `${bands}<div class="gl" style="bottom:50%"><i>50%</i></div><div class="gl" style="bottom:100%"><i>100%</i></div>${marks}${bars}`;
@@ -792,6 +854,7 @@
     const segs = [];
     let path = '';
     let area = '';
+    let othersPath = ''; // the parts of the line that others raised, drawn over it in their color
     let nowDot = '';
     for (const c of cycles) {
       if (!c.P.length) continue;
@@ -800,17 +863,18 @@
       path += p;
       area += `${p}V100H${Math.round(X(c.P[0].t) * 100) / 100}Z`;
       segs.push({ c: curve, lineStart: c.P[0].t, lineEnd: c.lineEnd });
+      if (showSplit) for (const [i0, i1] of otherRuns(c.P, rises, at.from)) othersPath += curveRunPath(curve, X, Y, i0, i1);
       if (c.k === 0 && c.lineEnd > start && c.lineEnd <= end) nowDot = `<div class="wdot nowdot" style="left:${x(c.lineEnd)}%;bottom:${clamp(c.reached)}%"></div>`;
     }
-    chartModel = segs.length ? { start, span, segs } : null; // what the mouse tracker reads
+    chartModel = segs.length ? { start, span, segs, rises: showSplit ? rises : null, mine: mineRises, from: at ? at.from : 0 } : null; // what the mouse tracker reads
     const zoom = [1, 2, 4].includes(ui.zoom) ? ui.zoom : 1;
-    html += `<div class="chart z${zoom}" id="chart" tabindex="0" role="group" aria-label="Weekly limit and 5-hour sessions, ${esc(rangeText)}${weekNum != null ? `, ${weekNum}% ${monthly ? 'on average per week' : 'used'}` : ''}" data-now="${now > start && now <= end ? x(now) : ''}">
+    html += `<div class="chart z${zoom}" id="chart" tabindex="0" role="group" aria-label="Weekly limit and 5-hour sessions, ${esc(rangeText)}${weekNum != null ? `, ${weekNum}% ${monthly ? 'on average per week' : 'used'}` : ''}${showSplit ? `, others raised the weekly line ${drawnRises.length} time${drawnRises.length === 1 ? '' : 's'} in this range` : ''}" data-now="${now > start && now <= end ? x(now) : ''}">
         <div class="chart-inner" style="width:${zoom * 100}%">
-          <div class="plot sessions" id="plot">${sessionsPlot}${path ? `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path class="area" d="${area}"/><path class="halo" d="${path}" vector-effect="non-scaling-stroke"/><path d="${path}" vector-effect="non-scaling-stroke"/></svg>` : slots.length ? '' : `<div class="empty-plot">No usage recorded this ${unit}</div>`}${nowDot}<div class="track" id="track" hidden><i></i></div></div>
+          <div class="plot sessions" id="plot">${sessionsPlot}${path ? `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path class="area" d="${area}"/><path class="halo" d="${path}" vector-effect="non-scaling-stroke"/><path d="${path}" vector-effect="non-scaling-stroke"/>${othersPath ? `<path class="oth" d="${othersPath}" vector-effect="non-scaling-stroke"/>` : ''}</svg>` : slots.length ? '' : `<div class="empty-plot">No usage recorded this ${unit}</div>`}${nowDot}<div class="track" id="track" hidden><i></i></div></div>
           <div class="xlabels">${labels}</div>
         </div>
       </div>
-      <div class="legend"><span class="lg-week" title="How much of the weekly limit was used over time. Move the mouse onto the line to read it.">line: week used${isNow && cur != null ? ` ${cur}%` : ''}</span><span class="lg-bars" title="Each bar is one 5-hour session. Its height is how much of that session you used.">bars: session used</span>
+      <div class="legend"><span class="lg-week" title="${esc(`How much of the weekly limit was used over time. Move the mouse onto the line to read it.${showSplit ? `\n${SPLIT_NOTE}` : ''}`)}">line: week used${isNow && cur != null ? ` ${cur}%` : ''}${showSplit ? ' <span class="lg-split">(<i class="lg-dash me"></i>me <i class="lg-dash ot"></i>others)</span>' : ''}</span><span class="lg-bars" title="${esc(`Each bar is one 5-hour session. Its height is how much of that session was used.${showSplit ? `\nThe lower part is this PC (me), the upper part is others.\nGrey bars are before this PC's activity history (14 days) and are not split.\n${SPLIT_NOTE}` : ''}`)}">bars: session used${showSplit ? ' <i class="lg-stack" aria-hidden="true"><b class="me"></b><b class="ot"></b></i>' : ''}</span>
         <span class="zoom" role="group" aria-label="Zoom"><button class="icon-btn" data-act="zoomOut" title="Zoom out" aria-label="Zoom out"${zoom === 1 ? ' disabled' : ''}>${I.minus}</button><button class="icon-btn" data-act="zoomIn" title="Zoom in. Drag the chart to move; drag past the edge for another ${unit}." aria-label="Zoom in"${zoom === 4 ? ' disabled' : ''}>${I.plus}</button></span>
       </div>`;
 
@@ -1023,18 +1087,40 @@
     return hours >= 1 ? `${hours}h left` : `${minsUntil(iso) || 1} min left`;
   }
 
-  function meter(label, limit, kind, extraTip) {
+  /**
+   * How a meter is cut into "you" and "others" (attribution.js), or null when there is nothing to show.
+   * p: the percent shown; split: { mine, others } in points. Whole numbers add up to p.
+   */
+  function splitView(p, split) {
+    if (!split || !(split.others >= 1) || !(p > 0)) return null;
+    const mine = Math.max(0, Math.round(split.mine));
+    const others = Math.max(0, Math.round(split.mine + split.others) - mine);
+    const mineW = Math.max(0, Math.min(100, split.mine));
+    const othersW = Math.max(0, Math.min(100 - mineW, split.others));
+    return {
+      mine,
+      others,
+      mineW,
+      othersW,
+      tip: `You (this PC): ${mine}%\nOthers (elsewhere): ${others}%\nEstimated from when this PC was active. Others also includes your own claude.ai web or phone app use.`,
+      aria: `you ${mine}%, others ${others}%`,
+    };
+  }
+
+  function meter(label, limit, kind, extraTip, split) {
     if (!limit) return `<div class="meter"><div class="meter-top"><span>${label}</span><span class="pct muted">No data</span></div></div>`;
     const p = Number(limit.percent) || 0;
     const level = p >= 100 ? 'full' : p >= 80 || limit.severity === 'warning' ? 'warn' : '';
     const when = limit.resetsAt ? `resets ${resetShort(limit.resetsAt)}` : limit.resetAt ? 'just reset' : '';
+    const sv = splitView(p, split);
     const tip = [
       limit.resetsAt ? resetText(limit.resetsAt) : limit.resetAt ? `Reset at ${new Date(limit.resetAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}, starting fresh. Your next message confirms it.` : '',
       extraTip || '',
+      sv ? sv.tip : '',
     ].filter(Boolean).join('\n');
     return `<div class="meter ${level}" title="${esc(tip)}">
-      <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${kind === 'weekly' && limit.resetsAt && leftText(limit.resetsAt) ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}">${leftText(limit.resetsAt)}</span>` : ''}<span class="pct">${p}%</span></div>
-      <div class="bar" role="progressbar" aria-label="${label}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${clamp(p)}%"></i></div>
+      <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${kind === 'weekly' && limit.resetsAt && leftText(limit.resetsAt) ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}">${leftText(limit.resetsAt)}</span>` : ''}${sv ? `<span class="split-tag" aria-hidden="true"><i></i>${sv.others}% others</span>` : ''}<span class="pct">${p}%</span></div>
+      <div class="bar${sv ? ' split' : ''}" role="progressbar" aria-label="${label}${sv ? `: ${sv.aria}` : ''}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100">${sv ? `<i style="width:${sv.mineW}%"></i><i class="others" style="width:${sv.othersW}%"></i>` : `<i style="width:${clamp(p)}%"></i>`}</div>
     </div>`;
   }
 
@@ -1204,8 +1290,8 @@ Last asked Claude: ${new Date(lv.checkedAt).toLocaleTimeString()}` : '');
       html += `<p class="note">${lv.checking ? 'Asking Claude for usage…' : 'No usage yet. It appears after your first message with this account.'}</p>`;
     } else {
       const split = u.breakdown && u.breakdown.length ? `This week: ${u.breakdown.map((b) => `${b.name} ${b.percent}%`).join(', ')}` : '';
-      html += meter('Session', u.session, 'session', 'The 5-hour limit');
-      html += meter('Week', u.weekly, 'weekly', ['The 7-day limit', split].filter(Boolean).join('\n'));
+      html += meter('Session', u.session, 'session', 'The 5-hour limit', a.split && a.split.session);
+      html += meter('Week', u.weekly, 'weekly', ['The 7-day limit', split].filter(Boolean).join('\n'), a.split && a.split.weekly);
       html += sessionsGraph(a);
       if (u.extra) {
         const pct = u.extra.percent != null ? u.extra.percent : u.extra.limit ? (u.extra.used / u.extra.limit) * 100 : 0;

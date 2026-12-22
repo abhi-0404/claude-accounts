@@ -10,6 +10,7 @@ const lib = require('./lib');
 const live = require('./live');
 const { buildState, folderPath: stateFolderPath } = require('./state');
 const history = require('./history');
+const attribution = require('./attribution');
 const chat = require('./chat');
 
 const VIEW_ID = 'claudeAccounts.panel';
@@ -660,6 +661,7 @@ function sendAutoStart(item, late = false) {
       }
       const answeredAt = Date.now(); // the window began before this (Claude starts it on a 10-minute mark)
       noteTried(item.key, true);
+      changeShared('autoStartSends', (cur) => autostart.addSend(cur, item.key, answeredAt)); // for the "others" split: a send leaves no transcript
       for (const d of autostart.CONFIRM_DELAYS_MS) setTimeout(() => checkUsage(account), d); // the new window appears after a short delay
       resolve(answeredAt);
     }));
@@ -801,8 +803,139 @@ function currentStateBase(weekly) {
     folders: new Map([...folderCache].filter(([, v]) => v)),
     live: liveInfo,
     accountIds,
+    splits: usageSplits(),
     relay: relayState,
   });
+}
+
+/** Per account: how much of each meter this PC used and how much others did (attribution.js), or null. */
+function usageSplits() {
+  const out = new Map();
+  const now = Date.now();
+  if (!activityReady) return out; // before the first scan every reply would look like someone else's
+  const sends = sharedState().get('autoStartSends') || {}; // auto-start messages leave no transcript; read once, not per account
+  for (const a of accounts()) {
+    const k = key(a);
+    const acc = usageHistory.accounts[k];
+    const plan = planCache.get(k);
+    if (!acc || !plan) continue;
+    const mine = localActivity(k, sends);
+    if (!mine) continue;
+    const r = attribution.accountSplit(acc, plan, mine, now);
+    if (r) out.set(k, r);
+  }
+  return out;
+}
+
+/** This PC's reply times for an account (transcripts plus auto-start messages), sorted; null while its id is unknown. */
+function localActivity(k, sends) {
+  const id = accountIds.get(k);
+  if (!id) return null;
+  const local = activityById[id] || [];
+  const own = sends[k];
+  return Array.isArray(own) && own.length ? [...local, ...own].sort((x, y) => x - y) : local;
+}
+
+/** What the History chart needs to colour who used each session and who raised the weekly line (attribution.chartSplit). */
+function chartAttribution(k, slots, sends) {
+  if (!activityReady) return null;
+  const mine = localActivity(k, sends);
+  const acc = usageHistory.accounts[k];
+  if (!mine || !acc) return null;
+  const now = Date.now();
+  return attribution.chartSplit(acc, slots, mine, now, now - attribution.RETAIN_MS);
+}
+
+const activityFile = () => path.join(dataDir(), 'activity-cache.json'); // what the scanners remember, so a new window reads only what changed
+const activityScanners = new Map(); // projects folder -> attribution.ActivityScanner (this PC's Claude Code replies)
+let activityById = {}; // account id -> sorted reply times (one per minute) of the last 14 days, from every history folder
+let activityStored = null; // the saved cache, until each scanner has taken its part
+let activityScanning = false;
+let activityReady = false; // the first scan is done
+let activityAgain = false; // another pass was asked for while one ran
+let activityScannedAt = 0;
+let activitySavedAt = 0;
+let activitySoonTimer;
+const ACTIVITY_EVERY_MS = 90 * 1000;
+const ACTIVITY_SAVE_MS = 60 * 1000;
+
+function loadActivityCache() {
+  try {
+    const data = shared.readJson(activityFile());
+    activityStored = data && data.version === 3 && shared.isObject(data.roots) ? data.roots : {};
+  } catch {
+    activityStored = {}; // damaged or busy: the files are read again
+  }
+}
+
+function saveActivityCache(force) {
+  const scanners = [...activityScanners.entries()];
+  if (!scanners.some(([, sc]) => sc.dirty) || (!force && Date.now() - activitySavedAt < ACTIVITY_SAVE_MS)) return;
+  activitySavedAt = Date.now();
+  try {
+    fs.mkdirSync(dataDir(), { recursive: true });
+    shared.writeAtomic(activityFile(), { version: 3, roots: Object.fromEntries(scanners.map(([root, sc]) => [root, sc.dump()])) });
+  } catch (e) {
+    log.warn(`activity cache not saved: ${e.message}`);
+  }
+}
+
+/** Reads this PC's Claude Code replies per account (cached per file, so a pass is a few stats), at most every 90 s unless forced. */
+async function refreshActivity(force) {
+  if (disposed) return;
+  if (activityScanning) {
+    if (force) activityAgain = true; // new usage arrived during a pass: one more after it
+    return;
+  }
+  if (!force && Date.now() - activityScannedAt < ACTIVITY_EVERY_MS) return;
+  activityScanning = true;
+  activityScannedAt = Date.now();
+  try {
+    if (!activityStored) loadActivityCache();
+    const maps = [];
+    const done = new Set();
+    for (const a of oncePerHistory()) {
+      const root = lib.projectsPath(lib.historyDir(a.configDir));
+      const rk = lib.normalizeDir(root);
+      if (done.has(rk)) continue;
+      done.add(rk);
+      let scanner = activityScanners.get(rk);
+      if (!scanner) {
+        scanner = new attribution.ActivityScanner();
+        if (activityStored[rk]) scanner.load(activityStored[rk]);
+        activityScanners.set(rk, scanner);
+      }
+      maps.push(await scanner.scan(root, Date.now(), { cancelled: () => disposed }));
+      if (disposed) return;
+    }
+    const next = attribution.mergeActivity(maps); // the same account id in two folders is one list
+    const sig = (m) => Object.keys(m).sort().map((id) => `${id}:${m[id].length}:${m[id][m[id].length - 1]}`).join('|');
+    const changed = sig(next) !== sig(activityById);
+    activityById = next;
+    if (!activityReady) {
+      activityReady = true;
+      post();
+    }
+    saveActivityCache(false);
+    if (changed) post();
+  } catch (e) {
+    log.warn(`activity scan: ${e.message}`);
+  } finally {
+    activityScanning = false;
+    if (activityAgain && !disposed) {
+      activityAgain = false;
+      setImmediate(() => refreshActivity(true));
+    }
+  }
+}
+
+/** A reply or a usage change just happened: look again shortly (once for a burst), so a fresh local reply is not shown as "others". */
+function refreshActivitySoon() {
+  if (disposed || activitySoonTimer) return;
+  activitySoonTimer = setTimeout(() => {
+    activitySoonTimer = undefined;
+    refreshActivity(true);
+  }, 2500);
 }
 
 // ---------- Usage resets ----------
@@ -842,7 +975,10 @@ function offerPlan(k, candidate) {
   if (candidate && candidate.fetchedAt && !recorded.has(`${k}|${candidate.fetchedAt}`)) {
     recorded.add(`${k}|${candidate.fetchedAt}`);
     history.record(usageHistory, k, candidate); // what the panel shows
-    if (history.record(rawHistory, k, candidate)) saveHistorySoon(); // what is stored
+    if (history.record(rawHistory, k, candidate)) {
+      saveHistorySoon(); // what is stored
+      refreshActivitySoon(); // the numbers moved: whose replies were they
+    }
   }
   const next = live.choosePlan(planCache.get(k), candidate);
   if (next) planCache.set(k, next);
@@ -1010,14 +1146,17 @@ function alertFor(k, plan, share, pace) {
 
 function weeklyInfo() {
   const info = new Map();
+  const sends = sharedState().get('autoStartSends') || {};
   const pace = history.pattern(usageHistory); // your usual pace, learned across all accounts
   for (const a of accounts()) {
     const k = key(a);
     const plan = planCache.get(k);
     const share = history.learnedShare(usageHistory, k);
     const weeklyReset = plan && plan.weekly && plan.weekly.resetsAt;
+    const series = history.series(usageHistory, k, Date.now() - 27 * 7 * 24 * 3600 * 1000);
     info.set(k, {
-      series: history.series(usageHistory, k, Date.now() - 27 * 7 * 24 * 3600 * 1000),
+      series,
+      attrib: chartAttribution(k, series.slots, sends), // { from, slots, rises } or null
       cycles: history.cycles(usageHistory, k, weeklyReset, 156), // every week kept (three years)
       weeklyReset: weeklyReset || null,
       summary: history.weekSummary(usageHistory, k, weeklyReset),
@@ -1643,6 +1782,7 @@ async function load(account, parts) {
     );
   }
   if (parts.has('history')) jobs.push(loadHistory(account));
+  if (parts.has('history')) refreshActivitySoon(); // a chat file grew
   await Promise.allSettled(jobs);
   post();
 }
@@ -2489,6 +2629,7 @@ function activate(context) {
     watchAll();
     accounts().forEach((a) => schedule(a, 'plan'));
     oncePerHistory().forEach((a) => schedule(a, 'history'));
+    refreshActivity();
     refreshHistory();
     syncSettings();
     // Every minute: re-read Claude's saved usage and chats (above), apply any reset, redraw.
@@ -2547,6 +2688,8 @@ function activate(context) {
         clearTimeout(autoTimer);
         clearTimeout(historySaveTimer);
         if (historyDirty) saveHistory();
+        clearTimeout(activitySoonTimer);
+        saveActivityCache(true);
         watchers.forEach((w) => w.close());
       },
     },
@@ -2647,8 +2790,10 @@ function activate(context) {
     rollAutoStarts();
     runAutoStarts().catch(() => {});
   }, 4000); // missed or due schedules from before a restart
+  const activityTimer = setTimeout(() => refreshActivity(true), 3000); // after accounts are read, off the start-up path
   const agentTimer = setTimeout(syncAgent, 8000); // after the start-up work, so it does not slow it down
   context.subscriptions.push({ dispose: () => clearTimeout(agentTimer) });
+  context.subscriptions.push({ dispose: () => clearTimeout(activityTimer) });
   const shareTimer = setTimeout(autoShareConnectors, 30 * 1000); // connectors added in one account reach the others
   context.subscriptions.push({ dispose: () => clearTimeout(shareTimer) });
 }
@@ -2675,9 +2820,11 @@ function phoneSessions() {
 
 /** Accounts with their usage, for the phone page and for picking a project's account. */
 function phoneAccounts() {
+  const splits = usageSplits();
   return accounts().map((a) => {
     const p = planCache.get(key(a));
     return {
+      split: splits.get(key(a)) || null,
       key: key(a),
       label: a.label,
       configDir: a.configDir,

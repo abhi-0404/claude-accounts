@@ -45,6 +45,14 @@
 
   const pct = (n) => (n == null ? '?' : `${n}%`);
   const barClass = (n) => (n >= 85 ? 'high' : n >= 60 ? 'mid' : '');
+  // A meter bar; with a split, your part keeps the level color and the others' part has its own.
+  const bar = (n, split) => {
+    const w = Math.min(100, n || 0);
+    if (!split) return `<div class="bar"><i class="${barClass(n)}" style="width:${w}%"></i></div>`;
+    const mine = Math.min(100, split.mine);
+    return `<div class="bar split" title="You (this PC): ${split.mine}%&#10;Others (elsewhere): ${split.others}%&#10;Estimated from when this PC was active."><i class="${barClass(n)}" style="width:${mine}%"></i><i class="others" style="width:${Math.max(0, Math.min(100 - mine, split.others))}%"></i></div>`;
+  };
+  const othersTag = (split) => (split ? ` <span class="others-tag"><i></i>${split.others}% others</span>` : '');
   const ago = (ms) => {
     if (!ms) return '';
     const m = Math.round((Date.now() - ms) / 60000);
@@ -123,8 +131,8 @@
     const accts = state.accounts
       .map(
         (a) => `<div class="card acct${a.signedIn ? '' : ' out'}"><div class="name">${esc(a.label)}</div>
-        ${a.signedIn ? `<div class="small">5-hour ${pct(a.session)} ${esc(resetIn(a.sessionResetsAt))}</div><div class="bar"><i class="${barClass(a.session)}" style="width:${Math.min(100, a.session || 0)}%"></i></div>
-        <div class="small">Week ${pct(a.weekly)}</div><div class="bar"><i class="${barClass(a.weekly)}" style="width:${Math.min(100, a.weekly || 0)}%"></i></div>` : '<div class="small">Signed out</div>'}</div>`
+        ${a.signedIn ? `<div class="small">5-hour ${pct(a.session)} ${esc(resetIn(a.sessionResetsAt))}${othersTag(a.sessionSplit)}</div>${bar(a.session, a.sessionSplit)}
+        <div class="small">Week ${pct(a.weekly)}${othersTag(a.weeklySplit)}</div>${bar(a.weekly, a.weeklySplit)}` : '<div class="small">Signed out</div>'}</div>`
       )
       .join('');
     const open = state.open

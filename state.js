@@ -85,6 +85,7 @@ function buildState(input) {
       usage: plans.get(key(a)) || null,
       live: liveInfo.get(key(a)) || { checking: false, checkedAt: 0, error: null },
       weekly: (input.weekly && input.weekly.get(key(a))) || null,
+      split: (input.splits && input.splits.get(key(a))) || null, // { session, weekly }: { mine, others } in points (attribution.js)
     };
   });
 

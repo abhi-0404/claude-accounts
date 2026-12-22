@@ -290,6 +290,7 @@ async function sendOne(d, r, item, forget, deadline) {
       return { reason: `failed: ${short(res.error)}` };
     }
     quiet(d, `${label}: send not noted`, () => note({ ok: true }));
+    quiet(d, `${label}: send not logged`, () => d.state.set('autoStartSends', (cur) => autostart.addSend(cur, key, d.now()))); // only a send that went through, for the "others" split
     return { sentAt: d.now() };
   };
   let res;

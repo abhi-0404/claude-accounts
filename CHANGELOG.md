@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.24.0
+
+- The History chart now shows who used the account. When someone else used it in the range shown, each 5-hour session bar is stacked (me at the bottom in the chart color, others on top in cyan), and the weekly line is drawn in cyan where others raised it. Hover a bar for "Me (this PC)" and "Others", hover the line for "Last rise by". The legend reads "line: week used 53% (me, others)". Without others in the range the chart looks as before.
+- "Others" is now the same cyan in the meters, the chart and the phone page (it was purple in 0.23.0).
+- This PC's activity is kept for 14 days instead of 7, so this week and last week can be split. Sessions and weeks older than the activity data are not split (nothing is guessed).
+- Fixes to the estimate: replies of helper agents (subagents) now count as this PC's, a reply is no longer counted again for the next rise, and the split is not shown until the first scan has finished. The scan cache is saved and shared by all windows, so a new window reads only what changed.
+
+## 0.23.0
+
+- Usage meters now show who used the quota. If someone else uses the same Claude account (a teammate, another device, the web or phone app), the Session and Week bars split in two: your part keeps the usual color and the rest ("others") is drawn in a second color, with a small "N% others" tag. Hover the meter for "You (this PC)" and "Others (elsewhere)" in percent.
+- It is an estimate: Anthropic gives no per-device numbers, so each rise in usage is credited to this PC when Claude Code ran here for that account at that time (chat transcripts of the last 7 days, plus auto-start messages), otherwise to others. Others also includes your own claude.ai web and phone app use. Nothing is shown when others used less than 1%, and the meter looks as before.
+- The phone page shows the same split on its account bars.
+- Cheap by design: transcripts are read once, then only new lines, and at most every 90 seconds.
+
 ## 0.22.0
 
 - New **MCP Servers** view in the Claude Accounts sidebar: every MCP server (from plugins, per-account servers and claude.ai connectors) with whether it is connected, failed or needs authentication, and how many accounts it works in. Open a server to see each account and its error. The worst problems come first.

@@ -143,6 +143,7 @@ function pickAccount(store, cwd, candidates) {
 
 /** Accounts as the page shows them (no folders or other local details). */
 function publicAccounts(candidates) {
+  const part = (x) => (x && x.others >= 1 ? { mine: Math.round(x.mine), others: Math.round(x.mine + x.others) - Math.round(x.mine) } : null);
   return (candidates || []).map((c) => ({
     key: c.key,
     label: c.label,
@@ -151,6 +152,8 @@ function publicAccounts(candidates) {
     sessionResetsAt: c.sessionResetsAt || null,
     weekly: Number.isFinite(c.weeklyPercent) ? Math.round(c.weeklyPercent) : null,
     weeklyResetsAt: c.weeklyResetsAt || null,
+    sessionSplit: part(c.split && c.split.session), // how much of the meter this PC used and others used (attribution.js)
+    weeklySplit: part(c.split && c.split.weekly),
   }));
 }
 
