@@ -739,10 +739,19 @@ function bar(percent, width = 10) {
   return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
+/** Whole minutes until d when it is less than an hour away (rounded up, so never 0), else null. */
+function minsUntil(d, now = new Date()) {
+  const ms = d - now;
+  if (!Number.isFinite(ms) || ms <= 0 || ms >= 36e5) return null;
+  return Math.min(59, Math.ceil(ms / 6e4));
+}
+
 function fmtReset(iso, now = new Date()) {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
+  const mins = minsUntil(d, now);
+  if (mins != null) return `resets in ${mins} min`;
   const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const sameDay = d.toDateString() === now.toDateString();
   return sameDay ? `resets ${time}` : `resets ${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
@@ -770,11 +779,13 @@ function fmtAgoShort(ms, now = Date.now()) {
   return days < 14 ? `${days}d` : `${Math.floor(days / 7)}w`;
 }
 
-/** Compact reset time: "5:59 PM" today, "Fri 9:29 AM" later in the week, "Nov 20" further out. */
+/** Compact reset time: "in 42 min" under an hour, "5:59 PM" today, "Fri 9:29 AM" later in the week, "Nov 20" further out. */
 function fmtResetShort(iso, now = new Date()) {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
+  const mins = minsUntil(d, now);
+  if (mins != null) return `in ${mins} min`;
   const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   if (d.toDateString() === now.toDateString()) return time;
   if (d - now < 6 * 24 * 3600 * 1000) return `${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;

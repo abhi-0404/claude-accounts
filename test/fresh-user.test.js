@@ -90,6 +90,7 @@ const sandbox = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-fresh-home-'));
 process.env.HOME = sandbox;
 process.env.USERPROFILE = sandbox;
 process.env.LOCALAPPDATA = path.join(sandbox, 'AppData', 'Local');
+process.env.CLAUDE_ACCOUNTS_NO_TASK = '1'; // never register or remove the real scheduled task
 
 test('a new user sees the default Claude login as one account, and nothing outside Claude Accounts is changed', async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-fresh-'));

@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.22.0
+
+- New **MCP Servers** view in the Claude Accounts sidebar: every MCP server (from plugins, per-account servers and claude.ai connectors) with whether it is connected, failed or needs authentication, and how many accounts it works in. Open a server to see each account and its error. The worst problems come first.
+- The check runs `claude mcp list` for each signed-in account (two at a time) only when you press Check or refresh (never by itself, so opening many windows does not start many checks), and shows how long ago it ran. A result saved less than 10 minutes ago by another window shows at once. Keys in server addresses are hidden. Copy Error Detail copies one account's error.
+
+## 0.21.0
+
+- Auto-start now runs even when no editor is open. A hidden Windows scheduled task checks every 5 minutes (and after sleep or logon) and starts each signed-in account's next 5-hour window the moment the last one ends, so the windows follow one another all day and night. On by default (`claudeAccounts.autoStartInBackground`); turning it or `autoStartAll` off removes the task, and so does uninstalling.
+- When a window is due within the next 5 minutes, the check waits for it, so windows start on time instead of up to 5 minutes late.
+- A message that fails for a passing reason (no network after wake, Claude not found) is tried again after 10 minutes instead of 3 hours. A full limit still waits 3 hours.
+- A reset less than an hour away now shows the minutes left ("40 min left", "resets in 40 min", "40m") instead of "under 1h left", "<1h" or a clock time, in the panel, its tooltips and on the phone. The count updates every second.
+
+## 0.20.0
+
+- Auto-start for every account (on by default, `claudeAccounts.autoStartAll`): each signed-in account gets its next 5-hour window started on its own, right away when none is running, or the moment the current one ends. One tiny message with the cheapest model, as before. A used-up week is skipped, and a failed message is tried again after 3 hours.
+- An auto-start that falls while the PC is asleep now runs when it wakes (up to 5 hours late) instead of being dropped. The next auto-starts of that account move so the windows still follow one another.
+
 ## 0.19.0
 
 - Phone access: run **Claude Accounts: Pair Phone**, open the address it shows on your phone and type the 6-digit code. The phone stays paired. It never signs in to Claude: every chat runs on the laptop, with the account you pick.

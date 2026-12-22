@@ -1,5 +1,34 @@
 # Handoff
 
+## 2026-12-22: 0.22.0, MCP Servers view
+
+- New `mcp-status.js` and view `claudeAccounts.mcp` ("MCP Servers", next to Browsers): runs `claude mcp list` for each signed-in account (2 at a time, 90 s, cwd = home) only on "Check MCP servers" or refresh, never at startup. Rows group a server across accounts ("github plugin, connected in 9 of 10 accounts"), problems first; children show each account's status and detail; failed checks go under "Could not check".
+- The last result is saved (redacted) to `<data>/mcp-status.json`; another window shows it for 10 min instead of checking again. `redact()` hides URL credentials, secret query values and flags, and token shapes (github_pat_, ghp_, hf_, sk-, glpat-, xox, AKIA).
+- `claudeFor(account, args, opts)` takes optional `cwd`, `timeout`, `lenient`; existing callers unchanged.
+- Shared MCP setup on this PC (outside the repo): plugin `shared-mcp@abhi-local` in `D:\Claude\.claude-home\local-marketplace` (hf via `HF_TOKEN`, exa via optional `EXA_API_KEY`), plus `github@claude-plugins-official` (`GITHUB_PERSONAL_ACCESS_TOKEN`) and `huggingface-skills`, all enabled in the shared settings.json.
+- Reviewed by an Opus agent: 8 findings, 7 fixed (left: a killed check may leave stdio MCP server processes running). Tests: `node --test --test-timeout=60000 "test/*.test.js"`: 371 run, 370 pass, 1 skipped. Plain `node --test test/` fails on Node 22 ("Cannot find module test").
+- Packaged and installed 0.22.0 in VS Code and Kiro. Not committed. Left: open the view in a real window and click Check.
+
+## 2026-12-22: 0.21.0, auto-start with no editor open
+
+- New `agent.js` (plain Node): one pass per account: reads `state.json` (accounts and `autoStartAll` from `settings`, `{claudePath, enabled}` from `agent`), rolls the queue with `autostart.roll`, sends due tiny messages under `once.exclusive` with the same claim locks and `autoStartTried` as the editor, so the editor and the agent never both send. Keeps its live usage in `agentPlans` and confirms the real `resets_at` 20 s after a send. Waits in-process when the next start is under 5 min away. Run budget 8 min, single-instance lock `locks/agent.lock`, log `<data>/agent.log`. `node agent.js --data <data> --dry-run --no-fetch` prints a per-account summary and changes nothing.
+- New `bgtask.js`: copies the runtime files to `<data>/agent/`, registers the hidden task "Claude Accounts Auto-start" (current user, no admin): at logon and every 5 min, StartWhenAvailable, via `conhost.exe --headless node agent.js`. Retries without the logon trigger on access denied. Node path: Program Files first, temporary paths (fnm) rejected.
+- `extension.js` `syncAgent` (8 s after activation and on setting changes, async): writes `agent` and installs or removes the task. Setting `claudeAccounts.autoStartInBackground` (default on). One-time message with "Turn Off". Skipped in tests (`CLAUDE_ACCOUNTS_NO_TASK=1` or extension test mode). `uninstall.js` removes the task and the agent copies.
+- `autostart.js`: passing failures (spawn, network, timeout) retry after 10 min (`RETRY_TRANSIENT_MS`), Claude's own errors still 3 h; a pending mark before sending; `skipReason` no longer blocks the real reset when fresher usage shows no session.
+- Reviewed by an Opus agent: 16 findings, 15 fixed. Left: finding 1, the default login (`configDir` '') has key '' and `roll` skips it, in the editor too (none of the 10 accounts here uses it).
+- Verified: 120 tests pass (agent, bgtask, autostart, autostart-flow, quality, fresh-user, format); dry run on the real data shows every account's next window at its real end; a throwaway task with the generated XML was created without admin, ran Node hidden with paths containing spaces and `&`, and was deleted.
+- Packaged and installed 0.21.0 in VS Code and Kiro. The real task is created when an editor window reloads. Check: `schtasks /Query /TN "Claude Accounts Auto-start"` and `<data>/agent.log`. Not committed.
+- Also in 0.21.0: a reset under an hour shows minutes (`minsUntil` in media/panel.js; phone.js; lib.js `fmtReset`).
+
+## 2026-12-21: 0.20.0, auto-start every account, and runs missed while asleep
+
+- Bug: Ara DS auto-start due 16:50 on 21 Dec fell while the PC slept (15:54-18:17). On wake it was 87 min late; anything over 10 min (GRACE_MS) was dropped as missed, so no session started. Sends while awake worked (log: "auto-start sent" every 5 h).
+- Catch-up: `autostart.due` now covers up to `CATCH_UP_MS` (5 h) late; `pickDue` sends the latest per account; `reflow` moves the account's later entries to follow the new window after every send (Claude starts a window on the 10-minute mark at or before the message, so reflow uses the answer time). A late send refreshes usage first (`checkUsage(account, true)`).
+- Every account (`claudeAccounts.autoStartAll`, default on): `rollAutoStarts` (tick, start-up, every panel draw) keeps one entry per signed-in account: now when no window runs, else at its end (`windowEnd`: Claude's reported `resetsAt`, else 5 h after our last message). Shared `autoStartTried` {key: {at, ok}} is written before sending and after; `skipReason` refuses a second message within a window of our own; a failure waits 3 h; a used-up week and empty/half-written logins are skipped; an unticked window blocks its 5 hours. `answerError` reads `is_error` in the CLI JSON.
+- Expired access tokens are NOT skipped (the message renews them, as a chat does). This is the path that signed Riya and Abhishek out on 2-3 Dec when a renewal was refused. Watch the log for "lost its login" after a scheduled auto-start.
+- Reviewed twice by an Opus agent: 6 + 7 findings, all fixed except "reflow lost if the window closes mid-send" (roll refills). Fixes of the second review not reviewed again. Tests: `node --test test/*.test.js`: 291 run, 290 pass, 1 skipped.
+- Packaged and installed 0.20.0 in VS Code and Kiro. Not committed.
+
 ## 2026-12-15: 0.19.0, phone access
 
 - New `phone.js` (pure Node): `PhoneServer` serves `media/phone.html|js|css` and a JSON API; `PhoneChat` runs one Claude CLI per chat in stream-json mode (same protocol as `chat.js`), keeps events in memory, and the page long-polls `/api/events`. Listens only on 127.0.0.1 and Tailscale IPv4 (100.64.0.0/10), port `claudeAccounts.phone.port` (8787); the port is the one-window lock, other windows retry each minute (`syncPhone` in the tick).

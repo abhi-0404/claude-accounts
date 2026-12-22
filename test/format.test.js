@@ -28,6 +28,17 @@ test('fmtResetShort shows a time today, a weekday soon, a date later', () => {
   assert.equal(lib.fmtResetShort('not a date', now), '');
 });
 
+test('reset under an hour away shows minutes, not a clock time', () => {
+  const now = new Date(2026, 10, 9, 9, 0, 0);
+  const at = (ms) => new Date(now.getTime() + ms).toISOString();
+  assert.equal(lib.fmtResetShort(at(42 * 60e3), now), 'in 42 min');
+  assert.equal(lib.fmtResetShort(at(20e3), now), 'in 1 min', 'never "0 min"');
+  assert.equal(lib.fmtResetShort(at(59 * 60e3 + 50e3), now), 'in 59 min', 'still under an hour');
+  assert.equal(lib.fmtReset(at(5 * 60e3), now), 'resets in 5 min');
+  assert.match(lib.fmtResetShort(at(60 * 60e3), now), /10:00/, 'an hour or more keeps the clock time');
+  assert.match(lib.fmtResetShort(at(-60e3), now), /8:59/, 'a passed reset is not a countdown');
+});
+
 test('fmtMoney drops .00 and keeps cents', () => {
   assert.equal(lib.fmtMoney(500), '$500');
   assert.equal(lib.fmtMoney(18.72), '$18.72');

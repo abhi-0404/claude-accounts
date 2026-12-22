@@ -56,9 +56,10 @@
   };
   const resetIn = (iso) => {
     if (!iso) return '';
-    const m = Math.round((new Date(iso).getTime() - Date.now()) / 60000);
-    if (m <= 0) return 'resetting';
-    return m < 60 ? `resets in ${m} min` : `resets in ${Math.round(m / 60)} h`;
+    const ms = new Date(iso).getTime() - Date.now();
+    if (!(ms > 0)) return 'resetting';
+    if (ms < 36e5) return `resets in ${Math.min(59, Math.ceil(ms / 6e4))} min`; // under an hour: minutes, never "1 h"
+    return `resets in ${Math.round(ms / 36e5)} h`;
   };
   const acctLabel = (key) => (state.accounts.find((a) => a.key === key) || {}).label || 'No account';
   const acctOptions = (selected) =>

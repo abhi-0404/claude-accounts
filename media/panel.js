@@ -66,11 +66,20 @@
   /** A time rounded to the nearest minute: Claude sends resets like 15:29:59.84, which is 3:30, not 3:29. */
   const atMinute = (v) => new Date(Math.round(new Date(v).getTime() / 60000) * 60000);
 
-  /** "Resets today at 11:40 PM", "Resets tomorrow at 9:00 AM", "Resets Sat, Nov 14 at 9:29 AM". */
+  /** Whole minutes until a time when it is less than an hour away (rounded up, so never "0 min"), else null. */
+  function minsUntil(iso) {
+    const ms = new Date(iso).getTime() - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0 || ms >= 36e5) return null;
+    return Math.min(59, Math.ceil(ms / 6e4));
+  }
+
+  /** "Resets in 42 min (at 3:30 PM)", "Resets today at 11:40 PM", "Resets tomorrow at 9:00 AM", "Resets Sat, Nov 14 at 9:29 AM". */
   function resetText(iso) {
     const d = atMinute(iso);
     if (Number.isNaN(d.getTime())) return '';
     const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const mins = minsUntil(iso);
+    if (mins != null) return `Resets in ${mins} min (at ${time})`;
     const today = new Date();
     const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
     if (d.toDateString() === today.toDateString()) return `Resets today at ${time}`;
@@ -981,10 +990,12 @@
   // ---------- Account & usage ----------
 
 
-  /** "5:10 PM" today, "tomorrow 9 AM", else "Sat 9:30 AM". */
+  /** "in 42 min" under an hour away, "5:10 PM" today, "tomorrow 9 AM", else "Sat 9:30 AM". */
   function resetShort(iso) {
     const d = atMinute(iso);
     if (Number.isNaN(d.getTime())) return '';
+    const mins = minsUntil(iso);
+    if (mins != null) return `in ${mins} min`;
     const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(':00', '');
     const today = new Date();
     const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
@@ -993,23 +1004,23 @@
     return `${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
   }
 
-  /** "3d", "19h", "<1h": time until a reset, for the account list. Whole days once a day or more away. */
+  /** "3d", "19h", "42m": time until a reset, for the account list. Whole days once a day or more away. */
   function untilShort(iso) {
     const ms = atMinute(iso).getTime() - Date.now();
     if (!Number.isFinite(ms) || ms <= 0) return '';
     if (ms >= 864e5) return `${Math.floor(ms / 864e5)}d`;
     if (ms >= 36e5) return `${Math.floor(ms / 36e5)}h`;
-    return '<1h';
+    return `${minsUntil(iso) || 1}m`;
   }
 
-  /** "5 days left", "1 day left", "6h left", "under 1h left". */
+  /** "5 days left", "1 day left", "6h left", "42 min left". */
   function leftText(iso) {
     const ms = new Date(iso).getTime() - Date.now();
     if (!Number.isFinite(ms) || ms <= 0) return '';
     const days = Math.floor(ms / 864e5);
     if (days >= 1) return `${days} day${days === 1 ? '' : 's'} left`;
     const hours = Math.floor(ms / 36e5);
-    return hours >= 1 ? `${hours}h left` : 'under 1h left';
+    return hours >= 1 ? `${hours}h left` : `${minsUntil(iso) || 1} min left`;
   }
 
   function meter(label, limit, kind, extraTip) {

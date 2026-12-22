@@ -8,6 +8,8 @@ const os = require('os');
 const path = require('path');
 const Module = require('module');
 
+process.env.CLAUDE_ACCOUNTS_NO_TASK = '1'; // the extension must never register the real scheduled task from a test
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function memento(initial = {}) {

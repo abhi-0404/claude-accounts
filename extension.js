@@ -25,6 +25,7 @@ const autostart = require('./autostart');
 const shared = require('./shared');
 const chromeLink = require('./chrome-link');
 const browsers = require('./browsers');
+const mcpStatus = require('./mcp-status');
 const settingsSync = require('./sync');
 const broker = require('./broker');
 const oneCheck = require('./once');
@@ -33,6 +34,7 @@ const orgs = require('./orgs');
 const connectors = require('./connectors');
 const projectContext = require('./context');
 const phone = require('./phone');
+const bgtask = require('./bgtask');
 
 const statusCache = new Map(); // account key -> claude auth status
 const planCache = new Map(); // account key -> plan usage
@@ -273,12 +275,19 @@ let sharing = false;
 let sharedAt = 0;
 
 /** Runs Claude's own command for one account, so Claude does the writing of its settings. */
-function claudeFor(account, args) {
+function claudeFor(account, args, opts = {}) {
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
   const run = ({ child }) => new Promise((resolve, reject) => {
-    child(execFile(claudeCommand(), args, { env, timeout: 60000, windowsHide: true }, (err, stdout, stderr) => (err ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout))));
+    child(execFile(claudeCommand(), args, { env, cwd: opts.cwd, timeout: opts.timeout || 60000, windowsHide: true }, (err, stdout, stderr) => {
+      if (!opts.lenient) return err ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout);
+      try {
+        return resolve(mcpStatus.lenient(err, stdout, stderr));
+      } catch (x) {
+        return reject(x);
+      }
+    }));
   });
   return oneCheck.exclusive(account.configDir, 'settings', run);
 }
@@ -369,7 +378,7 @@ function changeShared(k, change) {
   }
 }
 // The same account list and settings in every editor (see sync.js). Paths of this editor alone stay out.
-const SYNCED = ['liveUsage', 'openChatsIn', 'autoRefresh', 'autoStartOnAlert', 'weeklyReminders', 'refreshSeconds', 'crossOrganizationChats', 'shareConnectors', 'handoffModel'];
+const SYNCED = ['liveUsage', 'openChatsIn', 'autoRefresh', 'autoStartOnAlert', 'autoStartAll', 'autoStartInBackground', 'weeklyReminders', 'refreshSeconds', 'crossOrganizationChats', 'shareConnectors', 'handoffModel'];
 let syncing = false;
 let syncAgain = false;
 let syncTimer;
@@ -481,6 +490,27 @@ function autoFillAlerts(info) {
   }
   if (changed) armAutoStarts();
 }
+
+// When each account last had an auto-start message sent, and whether it went through (shared by every window).
+const triedAuto = () => sharedState().get('autoStartTried') || {};
+const noteTried = (k, ok) => changeShared('autoStartTried', (cur) => ({ ...(cur || {}), [k]: { at: Date.now(), ok } }));
+
+/**
+ * Auto-start for every account (claudeAccounts.autoStartAll): each signed-in account always has its next
+ * session window scheduled, so a new one starts as soon as the last one ends, or right away when none runs.
+ */
+function rollAutoStarts() {
+  if (!cfg().get('autoStartAll', true)) return;
+  const tried = triedAuto();
+  const blocked = (a) => ['empty', 'busy'].includes(lib.autoCheckBlock(lib.loginState(a.configDir)));
+  const list = accounts().filter((a) => signedIn(a) && !blocked(a)).map((a) => ({ key: key(a), plan: planCache.get(key(a)), tried: tried[key(a)] }));
+  if (!list.length) return;
+  const r = autostart.roll(autoList(), list, declinedAuto());
+  if (!r.added.length) return;
+  changeAuto((cur) => autostart.roll(cur, list, declinedAuto()).list);
+  for (const x of r.added) log.info(`auto-start: next window of ${(findAccount(x.key) || { label: x.key }).label} set for ${new Date(x.start).toISOString()}`);
+  armAutoStarts();
+}
 const clock = (ms) => new Date(Math.round(ms / 60000) * 60000).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
 
 /** A status bar entry that shows while any auto-start is set: the next time, with all of them in the hover. */
@@ -554,9 +584,12 @@ async function runAutoStarts() {
     if (!account && Date.now() - item.start < 24 * 60 * 60 * 1000) continue;
     changeAuto((cur) => autostart.remove(cur, item));
     if (!account || !autostart.claim(locksDir(), { key: `missed-${item.key}`, start: item.start })) continue;
-    vscode.window.showInformationMessage(`The auto-start for ${account.label} at ${clock(item.start)} was skipped because ${signedOut(account) ? 'it is not signed in' : 'no editor was open then'}.`);
+    vscode.window.showInformationMessage(`The auto-start for ${account.label} at ${clock(item.start)} was skipped because ${signedOut(account) ? 'it is not signed in' : 'the PC was asleep or no editor was open for the whole window'}.`);
   }
-  for (const item of autostart.due(list)) {
+  const { send, drop } = autostart.pickDue(list);
+  // An older due one of the same account: one message starts one window, the latest one is sent.
+  for (const item of drop) if (findAccount(item.key)) changeAuto((cur) => autostart.remove(cur, item));
+  for (const item of send) {
     // Only a window that can send takes it: the account is listed here and known to be signed in. Otherwise
     // it stays for another window, or for the next minute (right after a start the sign-in is not read yet).
     const account = findAccount(item.key);
@@ -567,49 +600,144 @@ async function runAutoStarts() {
       log.info('auto-start left to another window');
       continue;
     }
-    await sendAutoStart(item);
+    const late = autostart.late(item);
+    // Hours late: the saved usage may be old, and a session may have started elsewhere while the PC slept.
+    if (late) await checkUsage(account, true).catch(() => {});
+    const sentAt = await sendAutoStart(item, late);
+    // The next ones of this account move to follow the window this message began (no change when on time).
+    if (sentAt) changeAuto((cur) => autostart.reflow(cur, item.key, sentAt));
   }
   armAutoStarts();
   post();
 }
 
-/** The tiny message: the cheapest model, no chat saved. Skipped when a window is already running. */
-function sendAutoStart(item) {
+/**
+ * The tiny message: the cheapest model, no chat saved. Skipped when a window is already running.
+ * Resolves to the time it was sent, or 0 when nothing was sent. late: due while the PC slept, sent on wake.
+ */
+function sendAutoStart(item, late = false) {
   const account = findAccount(item.key);
-  if (!account) return Promise.resolve();
-  const why = autostart.skipReason(planCache.get(item.key), signedIn(account));
+  if (!account) return Promise.resolve(0);
+  const why = autostart.skipReason(planCache.get(item.key), signedIn(account), Date.now(), triedAuto()[item.key]);
   if (why) {
     vscode.window.setStatusBarMessage(`$(clock) Auto-start skipped for ${account.label}: ${why}.`, 8000);
-    return Promise.resolve();
+    log.info(`auto-start skipped for ${account.label}: ${why}`);
+    return Promise.resolve(0);
   }
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
   const send = ({ child }) => new Promise((resolve) => {
-    const late = autostart.skipReason(planCache.get(item.key), signedIn(account)); // again: this may have waited
-    if (late) {
-      log.info(`auto-start skipped for ${account.label}: ${late}`);
-      return resolve();
+    const busy = autostart.skipReason(planCache.get(item.key), signedIn(account), Date.now(), triedAuto()[item.key]); // again: this may have waited
+    if (busy) {
+      log.info(`auto-start skipped for ${account.label}: ${busy}`);
+      return resolve(0);
     }
     const before = lib.loginState(account.configDir);
     const startedAt = Date.now();
-    return child(execFile(claudeCommand(), autostart.messageArgs(), { env, timeout: 90000, windowsHide: true }, (err) => {
+    try {
+      // At once, and written directly: if this fails, nothing is sent, as another window could send a second one.
+      sharedState().set('autoStartTried', (cur) => ({ ...(cur || {}), [item.key]: { at: Date.now(), ok: true } }));
+    } catch (e) {
+      log.warn(`auto-start for ${account.label} not sent: the shared file is busy (${e.message})`);
+      return resolve(0);
+    }
+    return child(execFile(claudeCommand(), autostart.messageArgs(), { env, timeout: 90000, windowsHide: true }, (error, stdout) => {
       noteSignOut(account, before, startedAt, 'scheduled auto-start', true);
+      const err = error || autostart.answerError(stdout);
       if (err) {
         log.warn(`auto-start for ${account.label} failed: ${err.message}`);
+        noteTried(item.key, false);
         vscode.window.showWarningMessage(`The auto-start for ${account.label} could not run: ${err.message}`);
+        return resolve(0);
+      }
+      if (late) {
+        log.info(`auto-start sent late for ${account.label}: it was due at ${new Date(item.start).toISOString()}`);
+        vscode.window.showInformationMessage(`The auto-start for ${account.label} was due at ${clock(item.start)} while the PC was asleep or no editor was open. It ran now instead, so a new 5-hour window began, and the next auto-starts of ${account.label} moved to follow it.`);
       } else {
         log.info(`auto-start sent for ${account.label}`);
         vscode.window.setStatusBarMessage(`$(check) Auto-start: the next 5-hour window of ${account.label} has begun.`, 10000);
-        for (const d of autostart.CONFIRM_DELAYS_MS) setTimeout(() => checkUsage(account), d); // the new window appears after a short delay
       }
-      resolve();
+      const answeredAt = Date.now(); // the window began before this (Claude starts it on a 10-minute mark)
+      noteTried(item.key, true);
+      for (const d of autostart.CONFIRM_DELAYS_MS) setTimeout(() => checkUsage(account), d); // the new window appears after a short delay
+      resolve(answeredAt);
     }));
   });
   return oneCheck.exclusive(account.configDir, 'auto-start', send, { maxWaitMs: autostart.GRACE_MS }).catch((e) => {
     log.warn(`auto-start for ${account.label} failed: ${e.message}`);
+    noteTried(item.key, false);
     vscode.window.showWarningMessage(`The auto-start for ${account.label} could not run: ${e.message}`);
+    return 0;
   });
+}
+
+// ---------- Auto-start while no editor is open (a Windows scheduled task) ----------
+
+/** The Claude command as a full path when it can be found: the task runs without this editor's PATH and settings. */
+function absoluteClaude() {
+  const cmd = claudeCommand();
+  if (path.isAbsolute(cmd)) return cmd;
+  for (const dir of (process.env.PATH || '').split(path.delimiter)) {
+    const p = dir && path.join(dir, `${cmd}.exe`);
+    if (p && fs.existsSync(p)) return p;
+  }
+  return cmd;
+}
+
+let agentSig = '';
+let agentStatusChecked = false;
+let agentChain = Promise.resolve();
+/**
+ * Keeps the background runner (bgtask.js, agent.js) in step with the settings: on, it is registered and told which
+ * Claude to run; off, it is removed. Does nothing again until the setting, the version, the Claude path, Node or the
+ * data folder changes, so opening more windows does not re-register it. Runs in the background, one at a time.
+ */
+function syncAgent() {
+  if (!IS_WINDOWS || disposed || process.env.CLAUDE_ACCOUNTS_NO_TASK || (vscode.ExtensionMode && ctx.extensionMode === vscode.ExtensionMode.Test)) return Promise.resolve();
+  agentChain = agentChain.then(applyAgent).catch((e) => log.warn(`background auto-start: ${e.message}`));
+  return agentChain;
+}
+
+async function applyAgent() {
+  if (disposed) return;
+  const enabled = Boolean(cfg().get('autoStartAll', true) && cfg().get('autoStartInBackground', true));
+  const claudePath = absoluteClaude();
+  const version = ctx.extension.packageJSON.version;
+  const dir = dataDir();
+  const node = enabled ? await bgtask.findNode() : null;
+  const sig = JSON.stringify([enabled, claudePath, version, dir, node]);
+  if (sig === agentSig) return;
+  agentSig = sig;
+  changeShared('agent', () => ({ claudePath, enabled })); // the runner reads this, so a newer Claude path reaches it without a new task
+  if (sig === ctx.globalState.get('agentSig') && (!enabled || (node && fs.existsSync(node)))) {
+    if (!enabled) return;
+    if (agentStatusChecked) return;
+    agentStatusChecked = true; // asked once per editor session
+    if ((await bgtask.status()).installed) return;
+  }
+  const r = enabled ? await bgtask.install({ dataDir: dir, claudePath, version, wake: false, nodePath: node || undefined }) : await bgtask.uninstall({ dataDir: dir });
+  if (r.ok) {
+    ctx.globalState.update('agentSig', sig);
+    log.info(enabled ? 'background auto-start: the scheduled task is set up' : 'background auto-start: the scheduled task is removed');
+    if (enabled) tellAboutAgent();
+    return;
+  }
+  log.warn(`background auto-start not set up: ${r.reason}`);
+  if (r.reason === 'node not found' && !ctx.globalState.get('agentNodeWarned')) {
+    ctx.globalState.update('agentNodeWarned', true);
+    vscode.window.showWarningMessage('Auto-start can only run while no editor is open when Node.js is installed, and it was not found. Install Node.js (nodejs.org) and reload the window, or turn off claudeAccounts.autoStartInBackground.');
+  }
+}
+
+/** Once: say that auto-start now also runs without an editor, and offer to turn that off. */
+function tellAboutAgent() {
+  if (ctx.globalState.get('agentInformed')) return;
+  ctx.globalState.update('agentInformed', true);
+  Promise.resolve(vscode.window.showInformationMessage('Auto-start now also runs when no editor is open (Windows scheduled task, every 5 minutes).', 'OK', 'Turn Off')).then(
+    (choice) => (choice === 'Turn Off' ? cfg().update('autoStartInBackground', false, vscode.ConfigurationTarget.Global) : undefined),
+    () => {}
+  );
 }
 
 // ---------- Asking for a rating, gently ----------
@@ -653,6 +781,7 @@ function currentState() {
   const weekly = weeklyInfo();
   notifyWeeklyAlerts(weekly);
   autoFillAlerts(weekly);
+  rollAutoStarts();
   return { ...currentStateBase(weekly), rate: rating.shouldHint(ratingState()), refreshingAll: Boolean(refreshingAll), refreshedAllAt, autoStarts: autoList().map(({ key: k, start }) => ({ key: k, start })) };
 }
 
@@ -2367,12 +2496,38 @@ function activate(context) {
     post();
     autoRefreshVisible();
     syncPhone().catch((e) => log.warn(`phone: ${e.message}`));
+    rollAutoStarts();
     if (autostart.due(autoList()).length || autostart.missed(autoList()).length) runAutoStarts().catch(() => {});
     else armAutoStarts();
   }, TICK_MS);
   const refreshTick = setInterval(() => autoRefreshVisible(), 10 * 1000); // checks the interval, so the cadence is refreshSeconds
   const statusTick = setInterval(() => accounts().forEach((a) => schedule(a, 'status')), STATUS_MS);
   const reg = (id, fn) => vscode.commands.registerCommand(id, fn);
+  const mcpView = mcpStatus.register({
+    vscode,
+    log,
+    accounts: () => accounts().filter((a) => a.configDir && !signedOut(a)).map((a) => ({ key: a.configDir, label: a.label, dir: a.configDir })),
+    // cwd is the home folder so a project's .mcp.json servers are not mixed in; a failed server still prints the list
+    // (a killed or timed-out run is an error)
+    run: (a) => claudeFor({ configDir: a.dir }, ['mcp', 'list'], { timeout: 90000, cwd: os.homedir(), lenient: true }),
+    store: {
+      read: () => {
+        try {
+          return shared.readJson(path.join(dataDir(), 'mcp-status.json'));
+        } catch {
+          return null;
+        }
+      },
+      write: (data) => {
+        try {
+          fs.mkdirSync(dataDir(), { recursive: true });
+          shared.writeAtomic(path.join(dataDir(), 'mcp-status.json'), data);
+        } catch (err) {
+          log.warn(`mcp: result not saved: ${err.message}`);
+        }
+      },
+    },
+  });
   const browserView = browsers.register({ vscode, log, accounts: () => accounts().filter((a) => a.configDir && !signedOut(a)).map((a) => ({ label: a.label, dir: a.configDir })), home: homeDir, script: () => path.join(dataDir(), 'bin', 'chrome-link.js') });
 
   context.subscriptions.push(
@@ -2406,6 +2561,9 @@ function activate(context) {
     reg('claudeAccounts.browsersRefresh', browserView.refresh),
     reg('claudeAccounts.browsersConnect', browserView.connect),
     reg('claudeAccounts.browsersDisconnect', browserView.disconnect),
+    ...mcpView.disposables,
+    reg('claudeAccounts.mcpRefresh', mcpView.refresh),
+    reg('claudeAccounts.mcpCopyDetail', mcpView.copyDetail),
     reg('claudeAccounts.newSession', newSession),
     // The chat icon: a new chat in Claude Code (where you set it to open); our own tab only without that extension.
     reg('claudeAccounts.openChat', () => (hasClaudeExtension() ? openInClaude(undefined) : chat.open({}))),
@@ -2445,6 +2603,7 @@ function activate(context) {
         leaveRemovedAccount();
         watchAll();
         syncSettings();
+        if (['autoStartAll', 'autoStartInBackground', 'claudePath', 'homeDir'].some((k) => e.affectsConfiguration(`claudeAccounts.${k}`))) syncAgent();
         if (e.affectsConfiguration('claudeAccounts.homeDir')) {
           watchShared();
           installChromeCommand();
@@ -2484,7 +2643,12 @@ function activate(context) {
   setTimeout(() => openPending(), 1500);
   const phoneTimer = setTimeout(() => syncPhone().catch((e) => log.warn(`phone: ${e.message}`)), 3000);
   context.subscriptions.push({ dispose: () => clearTimeout(phoneTimer) }, { dispose: () => phoneServer && phoneServer.stop() });
-  setTimeout(() => runAutoStarts().catch(() => {}), 4000); // missed or due schedules from before a restart
+  setTimeout(() => {
+    rollAutoStarts();
+    runAutoStarts().catch(() => {});
+  }, 4000); // missed or due schedules from before a restart
+  const agentTimer = setTimeout(syncAgent, 8000); // after the start-up work, so it does not slow it down
+  context.subscriptions.push({ dispose: () => clearTimeout(agentTimer) });
   const shareTimer = setTimeout(autoShareConnectors, 30 * 1000); // connectors added in one account reach the others
   context.subscriptions.push({ dispose: () => clearTimeout(shareTimer) });
 }
