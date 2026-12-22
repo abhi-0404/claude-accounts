@@ -124,3 +124,176 @@ test('autoCheckBlock: unknown state does not block (behaves as before)', () => {
   assert.equal(lib.autoCheckBlock(null), '');
   assert.equal(lib.autoCheckBlock({ expiresAt: 0, hasTokens: true }), '', 'no expiry recorded');
 });
+
+// What happened on 22 Dec (Sam) and before: background work started Claude for a login that needed renewing. These
+// cover what every background start now checks first, and the login's fixed end date.
+test('loginState reports the fixed end and why Claude emptied a login, never the tokens', () => {
+  const now = Date.now();
+  const dir = loginFolder(oauth({ accessToken: SECRET_A, refreshToken: SECRET_R, expiresAt: now + 3600e3, refreshTokenExpiresAt: now + 3 * 86400e3 }));
+  const ended = loginFolder(oauth({ accessToken: '', refreshToken: '', expiresAt: 0, refreshTokenExpiresAt: now - 1000, loginEnded: 'time_limit' }));
+  try {
+    const s = lib.loginState(dir);
+    assert.equal(s.endsAt, now + 3 * 86400e3);
+    assert.equal(s.ended, undefined);
+    assert.ok(!JSON.stringify(s).includes('SECRET'), 'no token leaves loginState');
+    assert.deepEqual(lib.loginState(ended), { expiresAt: 0, hasTokens: false, endsAt: now - 1000, ended: 'time_limit' });
+  } finally {
+    rm(dir);
+    rm(ended);
+  }
+});
+
+test('loginEndsSoon: whole days left within 5 days, else null', () => {
+  const now = Date.UTC(2026, 11, 22, 12);
+  const s = (endsAt, hasTokens = true) => ({ expiresAt: now + 3600e3, hasTokens, endsAt });
+  assert.equal(lib.loginEndsSoon(s(now + 3.3 * 86400e3), now), 4, 'Vishal: 3.3 days left reads 4 days');
+  assert.equal(lib.loginEndsSoon(s(now + 2 * 3600e3), now), 1);
+  assert.equal(lib.loginEndsSoon(s(now - 1000), now), null, 'past its end: it has ended, not ending soon (see loginEnded)');
+  assert.equal(lib.loginEnded(s(now - 1000), now), true);
+  assert.equal(lib.loginEnded(s(now + 1000), now), false);
+  assert.equal(lib.loginEnded({ hasTokens: false, ended: 'time_limit' }, now), true, 'Claude marked it');
+  assert.equal(lib.loginEndsSoon(s(now + 6 * 86400e3), now), null, 'not yet');
+  assert.equal(lib.loginEndsSoon(s(now + 86400e3, false), now), null, 'already signed out');
+  assert.equal(lib.loginEndsSoon({ expiresAt: now, hasTokens: true }, now), null, 'no end recorded');
+  assert.equal(lib.loginEndsSoon(null, now), null);
+});
+
+test('beat: a gap longer than the heartbeat means the PC woke; the wake is kept until the next one', () => {
+  const t = Date.UTC(2026, 11, 22, 12);
+  let w = lib.beat(null, t);
+  assert.deepEqual(w, { beatAt: t, wokeAt: 0 }, 'a first beat is no wake');
+  w = lib.beat(w, t + 60e3);
+  assert.equal(w.wokeAt, 0, 'one minute later: awake all along');
+  w = lib.beat(w, t + 60e3 + 8 * 3600e3);
+  assert.equal(w.wokeAt, t + 60e3 + 8 * 3600e3, 'eight hours later: it slept');
+  w = lib.beat(w, t + 2 * 60e3 + 8 * 3600e3);
+  assert.equal(w.wokeAt, t + 60e3 + 8 * 3600e3, 'the wake time stays');
+  assert.equal(lib.beat({ beatAt: t }, t + 12 * 60e3, 11 * 60e3).wokeAt, t + 12 * 60e3, 'the agent uses its own gap');
+});
+
+test('renewalBlock: a login that needs renewing waits after a wake and without a network', () => {
+  const now = Date.UTC(2026, 11, 22, 12);
+  assert.equal(lib.renewalBlock({ now, wokeAt: now - 60e3, online: true }), 'waking');
+  assert.equal(lib.renewalBlock({ now, wokeAt: now - lib.WAKE_SETTLE_MS - 1, online: false }), 'offline');
+  assert.equal(lib.renewalBlock({ now, wokeAt: now - lib.WAKE_SETTLE_MS - 1, online: true }), '');
+  assert.equal(lib.renewalBlock({ now, wokeAt: 0, online: true }), '', 'no wake seen');
+});
+
+test('work nobody asked for keeps 10 minutes away from a renewal; a click keeps Claude\'s own 5', () => {
+  const now = Date.UTC(2026, 11, 22, 12);
+  const s = { expiresAt: now + 7 * 60e3, hasTokens: true };
+  assert.equal(lib.autoCheckBlock(s, now), '', 'a click may check it');
+  assert.equal(lib.autoCheckBlock(s, now, lib.BACKGROUND_MARGIN_MS), 'expired', 'a background check leaves it alone');
+  assert.equal(lib.autoCheckBlock({ ...s, expiresAt: now + 11 * 60e3 }, now, lib.BACKGROUND_MARGIN_MS), '');
+});
+
+test('readStatus looks at the login again right before Claude starts: within the margin it answers from the files', async (t) => {
+  const dir = loginFolder(oauth({ accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 7 * 60e3 }));
+  t.after(() => rm(dir));
+  fs.writeFileSync(path.join(dir, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'x@example.com' } }));
+  const missing = path.join(dir, 'no-such-claude.exe'); // starting it would fail with ENOENT
+  const r = await lib.readStatus(dir, missing);
+  assert.equal(r.blocked, 'expired');
+  assert.equal(r.loggedIn, true);
+  assert.equal(r.email, 'x@example.com');
+  assert.equal(r.error, undefined, 'Claude was not started');
+  const asked = await lib.readStatus(dir, missing, 60000, () => {}, 60e3);
+  assert.equal(asked.blocked, undefined, 'with a smaller margin Claude is started (and here not found)');
+});
+
+test('a patient run is never killed: after the wait the caller moves on and Claude ends by itself', async (t) => {
+  const dir = loginFolder();
+  t.after(() => rm(dir));
+  const file = path.join(dir, 'done');
+  const code = `setTimeout(() => require('fs').writeFileSync(${JSON.stringify(file)}, 'done'), 1200)`;
+  const answer = await new Promise((resolve) => {
+    const p = lib.runClaude(process.execPath, ['-e', code], { patient: true, waitMs: 200 }, (err) => resolve({ err, p }));
+  });
+  assert.equal(answer.err.patient, true);
+  assert.ok(!fs.existsSync(file), 'the caller stopped waiting before Claude finished');
+  await answer.p.exited;
+  assert.equal(fs.readFileSync(file, 'utf8'), 'done', 'it was left to finish');
+  const quick = path.join(dir, 'quick');
+  const killed = await new Promise((resolve) => {
+    const p = lib.runClaude(process.execPath, ['-e', code.replace(JSON.stringify(file), JSON.stringify(quick))], { timeoutMs: 200 }, (err) => p.exited.then(() => resolve(err)));
+  });
+  assert.ok(killed && killed.killed, 'not patient: stopped at the time limit, as before');
+  await new Promise((r) => setTimeout(r, 1300));
+  assert.ok(!fs.existsSync(quick));
+});
+
+test('the network check goes through the proxy Claude would use', async (t) => {
+  const http = require('http');
+  let status = 200;
+  const proxy = http.createServer((q, s) => s.end());
+  proxy.on('connect', (req, socket) => {
+    socket.end(`HTTP/1.1 ${status} X\r\n\r\n`);
+  });
+  await new Promise((r) => proxy.listen(0, '127.0.0.1', r));
+  t.after(() => proxy.close());
+  const env = { HTTPS_PROXY: `http://127.0.0.1:${proxy.address().port}` };
+  assert.equal(await lib.probeOnline('https://platform.claude.com/', 3000, env), true);
+  status = 502;
+  assert.equal(await lib.probeOnline('https://platform.claude.com/', 3000, env), false, 'the proxy could not reach the server');
+  status = 407;
+  assert.equal(await lib.probeOnline('https://platform.claude.com/', 3000, env), true, 'a proxy asking for a password answered: not offline');
+  assert.equal(await lib.probeOnline('https://platform.claude.com/', 3000, { HTTPS_PROXY: 'https://proxy.invalid:1' }), true, 'a proxy it cannot ask counts as unknown, so it does not block');
+  assert.equal(lib.proxyFor('https://platform.claude.com/', { HTTPS_PROXY: 'p:1', NO_PROXY: 'localhost,.claude.com' }), null, 'NO_PROXY is honored');
+  const closed = http.createServer();
+  await new Promise((r) => closed.listen(0, '127.0.0.1', r));
+  const port = closed.address().port;
+  await new Promise((r) => closed.close(r));
+  assert.equal(await lib.probeOnline('https://platform.claude.com/', 3000, { HTTP_PROXY: `127.0.0.1:${port}` }), false, 'a proxy that is not there');
+});
+
+test('a chat process being ended gets its input closed first, and is stopped only if it is still there after the grace', async () => {
+  const { EventEmitter } = require('events');
+  const { PassThrough } = require('stream');
+  const fake = () => Object.assign(new EventEmitter(), { stdin: new PassThrough(), exitCode: null, signalCode: null, kills: 0, kill() { this.kills += 1; } });
+  const stuck = fake();
+  lib.endGently(stuck, 100);
+  assert.equal(stuck.stdin.writableEnded, true, 'input ended at once');
+  assert.equal(stuck.kills, 0, 'not stopped at once: it may be renewing the login');
+  const done = fake();
+  lib.endGently(done, 100);
+  done.exitCode = 0;
+  done.emit('exit', 0);
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(stuck.kills, 1, 'still running after the grace: stopped');
+  assert.equal(done.kills, 0, 'it ended by itself: never stopped');
+  assert.equal(lib.END_GRACE_MS, 15000);
+});
+
+test('a patient run keeps its pid in a file while it runs, so a second one waits; a stuck one is stopped at the ceiling', async (t) => {
+  const dir = loginFolder();
+  t.after(() => rm(dir));
+  const file = lib.patientFile(dir, 'C:\\accounts\\a');
+  assert.equal(file, lib.patientFile(dir, 'c:/accounts/a/'), 'one file per account, however the folder is written');
+  assert.equal(lib.patientRunning(file), false, 'nothing recorded');
+  const stuck = 'setTimeout(() => {}, 20000)';
+  const t0 = Date.now();
+  const p = lib.runClaude(process.execPath, ['-e', stuck], { patient: true, waitMs: 100, ceilingMs: 600, pidFile: file }, () => {});
+  await new Promise((r) => setTimeout(r, 200));
+  assert.equal(lib.patientRunning(file), true, 'recorded while it runs');
+  assert.equal(JSON.parse(fs.readFileSync(file, 'utf8')).pid, p.pid);
+  await p.exited;
+  assert.ok(Date.now() - t0 < 5000, 'stopped at the ceiling, not after 20 s');
+  await new Promise((r) => setTimeout(r, 50));
+  assert.equal(fs.existsSync(file), false, 'the record goes with it');
+  assert.equal(lib.patientRunning(file), false);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now() }));
+  assert.equal(lib.patientRunning(file), true, 'a live pid on this PC');
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, host: os.hostname(), at: Date.now() - lib.PATIENT_CEILING_MS - 2 * 60e3 }));
+  assert.equal(lib.patientRunning(file), false, 'older than the ceiling: its pid may belong to something else now');
+  fs.writeFileSync(file, JSON.stringify({ pid: process.pid, host: 'another-pc', at: Date.now() }));
+  assert.equal(lib.patientRunning(file), false);
+  assert.equal(lib.PATIENT_CEILING_MS, 25 * 60e3);
+});
+
+test('a check the user asked for keeps 7 minutes away from a renewal', () => {
+  const now = Date.UTC(2026, 11, 22, 12);
+  assert.equal(lib.MANUAL_MARGIN_MS, 7 * 60e3);
+  assert.equal(lib.autoCheckBlock({ expiresAt: now + 6 * 60e3, hasTokens: true }, now, lib.MANUAL_MARGIN_MS), 'expired');
+  assert.equal(lib.autoCheckBlock({ expiresAt: now + 8 * 60e3, hasTokens: true }, now, lib.MANUAL_MARGIN_MS), '');
+});

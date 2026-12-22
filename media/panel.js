@@ -37,6 +37,8 @@
     bell: svg('<path d="M4 11.5V7a4 4 0 0 1 8 0v4.5l1 1.5H3z"/><path d="M6.5 14.5a1.5 1.5 0 0 0 3 0"/>'),
     trash: svg('<path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9M6.8 7v4.5M9.2 7v4.5"/>'),
     tab: svg('<rect x="1.5" y="3" width="13" height="10.5" rx="1.5"/><path d="M1.5 6.5h13M6 3v3.5"/>'),
+    check: svg('<path d="M3 8.5l3.2 3.2L13 4.8"/>'),
+    warn: svg('<path d="M8 2.5l6 10.5H2z"/><path d="M8 6.8v3M8 11.6v.1"/>'),
     sync: svg('<path d="M13.5 8A5.5 5.5 0 0 1 3.6 11.3M2.5 8a5.5 5.5 0 0 1 9.9-3.3"/><path d="M12.6 2v2.9H9.7M3.4 14v-2.9h2.9"/>'),
   };
 
@@ -152,6 +154,7 @@
   document.body.innerHTML = `
     <main data-vscode-context='{"preventDefaultContextMenuItems":true}'>
       <div id="banner" role="status" aria-live="polite"></div>
+      <div id="refresh-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="accounts" id="accounts" aria-label="Accounts"></div>
       ${section('sessions', 'Chats &amp; projects', '<span class="head-note" id="chats-note"></span>')}
       ${section('usage', 'Usage', '<span class="usage-head" id="usage-head"></span>')}
@@ -237,8 +240,35 @@
     }).map((x) => x.a);
   }
 
-  /** When every account was last refreshed ("1m", "4h"); the tip says how old each account's numbers are. */
+  // ---------- Refreshing every account ----------
+
+  const DONE_SHOW_MS = 3000; // the check mark of a row that was just refreshed
+  const SUMMARY_MS = 8000; // the line after a manual run
+  const NOTE_HOLD_MS = 2500; // "up to date" and the meter flash after one account's refresh
+  const flashed = new Map(); // account key -> the answer (liveInfo.result.at) whose changed meters already flashed
+  let lastRefreshClick = 0; // when Refresh all was clicked: a second click this soon is not meant as Stop
+  const STOP_GUARD_MS = 500;
+  /** What a screen reader hears about a run: its start and its summary, said once from one live region. */
+  function announceRun() {
+    const r = manualRun();
+    const text = !r ? '' : r.finishedAt ? (r.summary ? r.summary.text : '') : `Refreshing the usage of ${r.total} account${r.total === 1 ? '' : 's'}`;
+    const el = $('#refresh-live');
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+  /** The manual run being shown (going on, or ended in the last few seconds), or null. */
+  const manualRun = () => (state.refreshRun && state.refreshRun.manual ? state.refreshRun : null);
+  const runGoing = () => {
+    const r = manualRun();
+    return Boolean(r && !r.finishedAt);
+  };
+
+  /** When every account was last refreshed ("1m", "4h"), or while a run goes "3/10"; the tip says how old each account's numbers are. */
   function refreshedAll() {
+    const r = manualRun();
+    if (r && !r.finishedAt) {
+      const queued = r.queue.length;
+      return `<span class="age run-progress" title="${esc(`${r.done} of ${r.total} accounts done${queued ? `, ${queued} waiting` : ''}${r.failed.length ? `, ${r.failed.length} failed` : ''}`)}">${r.done}/${r.total}</span>`;
+    }
     const at = state.refreshedAllAt;
     if (!at) return '';
     const each = state.groups.flatMap((g) => g.accounts).map((a) => {
@@ -249,17 +279,51 @@
     return `<span class="age" data-ago-short="${at}" title="${esc([`All accounts refreshed ${agoLong(at)}`, 'Refreshes by itself every 5 minutes while this panel is open. Last updated:', ...each].join('\n'))}">${ago(at)}</span>`;
   }
 
+  /** The header button: refresh all, or (while a run goes) stop it. */
+  function refreshAllButton() {
+    const r = manualRun();
+    const going = Boolean(r && !r.finishedAt);
+    // The arrows keep turning; the square in the middle says a click stops the run.
+    if (going && r.stopped) return `<button class="icon-btn sync refresh-all spin stop" data-act="stopRefresh" title="Stopping after the checks in progress..." aria-label="Stopping" disabled>${I.sync}<i class="stop-sq" aria-hidden="true"></i></button>`;
+    if (going) return `<button class="icon-btn sync refresh-all spin stop" data-act="stopRefresh" title="Stop refreshing" aria-label="Stop refreshing">${I.sync}<i class="stop-sq" aria-hidden="true"></i></button>`;
+    return `<button class="icon-btn sync refresh-all" data-act="refreshAll" title="Refresh the usage of every account" aria-label="Refresh the usage of every account">${I.sync}</button>`;
+  }
+
+  /** A small mark at the end of an account row: waiting, checking, just refreshed or failed. */
+  function rowMark(a) {
+    const r = manualRun();
+    const mark = (kind, icon, tip, extra) => `<span class="rs ${kind}" role="img" aria-label="${esc(tip)}" title="${esc(tip)}"${extra || ''}>${icon}</span>`;
+    if ((a.live && a.live.checking) || (r && !r.finishedAt && r.current.includes(a.key))) return mark('checking', I.sync, 'Checking usage...');
+    if (!r) return '';
+    const idle = (r.notAsked || []).find((x) => x.key === a.key);
+    if (idle) return mark('idle', I.clock, idle.text);
+    const f = r.failed.find((x) => x.key === a.key);
+    if (f) return mark('failed', I.warn, `Could not refresh: ${f.text}${f.text === 'Unknown error' && f.raw ? `\n${f.raw}` : ''}`);
+    const at = r.doneAt && r.doneAt[a.key];
+    if (at && Date.now() - at < DONE_SHOW_MS) return mark('done', I.check, 'Refreshed', ` data-done-at="${at}"`);
+    if (!r.finishedAt && r.queue.includes(a.key)) return mark('queued', '<i></i>', 'Waiting to be checked');
+    return '';
+  }
+
+  /** The line after a manual run for a few seconds: what happened, and a way to retry the accounts that failed. */
+  function refreshSummary() {
+    const r = manualRun();
+    if (!r || !r.finishedAt || !r.summary || Date.now() - r.finishedAt >= SUMMARY_MS) return '';
+    const retry = r.summary.retry || [];
+    return `<div class="refresh-sum${r.failed.length || (r.notAsked || []).length ? ' bad' : ''}" data-hide-at="${r.finishedAt + SUMMARY_MS}">${r.failed.length || (r.notAsked || []).length ? I.warn : I.check}<span class="txt">${esc(r.summary.text)}</span>${retry.length ? `<button class="link" data-act="retryFailed" data-keys="${esc(JSON.stringify(retry))}">Retry failed</button>` : ''}</div>`;
+  }
   function renderAccounts() {
     $('#accounts').innerHTML = state.groups
-      .map((g) => {
+      .map((g, gi) => {
         const closed = !isOpen(`g:${g.name}`);
         return `<div class="group ${closed ? 'closed' : ''}">
           <div class="group-head">
             <button class="toggle" data-toggle="g:${esc(g.name)}" aria-expanded="${!closed}">${I.chev}<span class="ellipsis">${esc(g.name)}</span><span class="count">${g.accounts.length}</span></button>
-            ${refreshedAll()}<button class="icon-btn sync refresh-all ${state.refreshingAll ? 'spin' : ''}" data-act="refreshAll" title="${state.refreshingAll ? 'Refreshing every account...' : 'Refresh the usage of every account'}" aria-label="Refresh the usage of every account"${state.refreshingAll ? ' disabled' : ''}>${I.sync}</button>
+            ${refreshedAll()}${refreshAllButton()}
             <button class="icon-btn sort-btn ${ui.sortAccounts === 'manual' ? '' : 'on'}" data-act="sortAccounts" aria-pressed="${ui.sortAccounts !== 'manual'}" title="${ui.sortAccounts === 'manual' ? 'Your own order. Click to sort by the weekly reset, soonest first.' : 'Sorted by the weekly reset, soonest first. Click for your own order.'}" aria-label="Sort accounts by weekly reset">${I.sort}</button>
             <button class="icon-btn" data-act="add" data-group="${esc(g.name)}" title="Add an account to ${esc(g.name)}" aria-label="Add an account to ${esc(g.name)}">${I.plus}</button>
           </div>
+          ${gi === 0 ? refreshSummary() : ''}
           <div class="group-body" role="list">${g.accounts.length ? '<div class="acct-head" aria-hidden="true"><span class="name" title="Your Claude accounts">Account</span><span class="first" title="Session (5 hour) usage">5h</span><span class="week-head" title="Weekly (7 day) usage, and the time until it resets"><span>Week</span><span class="until">Reset</span></span><span class="use" title="The account Claude uses now, or a button to switch to another">Use</span></div>' : ''}${orderedAccounts(g.accounts).map(accountRow).join('')}${g.accounts.length === 1 ? '<div class="hint">Have another Claude account? <button class="link" data-act="add">Add it</button> to switch in one click.</div>' : ''}</div>
         </div>`;
       })
@@ -319,7 +383,7 @@
       const cell = row.querySelector('.acct-name');
       const label = row.querySelector('.acct-label');
       const bell = row.querySelector('.acct-bell');
-      const tight = Boolean(cell && label && bell) && label.scrollWidth + 17 > cell.clientWidth;
+      const tight = Boolean(cell && label && bell) && label.scrollWidth + 17 + (row.querySelector('.rs') ? 15 : 0) > cell.clientWidth;
       row.classList.toggle('bell-on-pic', tight);
     });
   }
@@ -348,7 +412,7 @@
     return `<div class="acct ${a.status} ${sel ? 'sel' : ''} ${a.active ? 'active' : ''}" role="listitem" tabindex="0" draggable="true" data-key="${esc(a.key)}" aria-current="${sel}" title="${esc(tip)}"
         data-vscode-context="${ctx({ webviewSection: 'account', accountKey: a.key, isActive: a.active, signedIn: a.status === 'signedIn', signedOut: a.status === 'signedOut' })}">
       <span class="avatar${avatarText(a.label, a).length > 1 ? ' two' : ''}"><span class="av-letter">${esc(avatarText(a.label, a))}</span>${picBell(a)}</span>
-      <span class="acct-name"><span class="acct-label ellipsis">${esc(a.label)}</span>${alertIcon(a)}</span>
+      <span class="acct-name"><span class="acct-label ellipsis">${esc(a.label)}</span>${alertIcon(a)}${rowMark(a)}</span>
       ${use}
       <span class="acct-side">${side}</span>
     </div>`;
@@ -1107,7 +1171,7 @@
     };
   }
 
-  function meter(label, limit, kind, extraTip, split) {
+  function meter(label, limit, kind, extraTip, split, flash) {
     if (!limit) return `<div class="meter"><div class="meter-top"><span>${label}</span><span class="pct muted">No data</span></div></div>`;
     const p = Number(limit.percent) || 0;
     const level = p >= 100 ? 'full' : p >= 80 || limit.severity === 'warning' ? 'warn' : '';
@@ -1118,7 +1182,7 @@
       extraTip || '',
       sv ? sv.tip : '',
     ].filter(Boolean).join('\n');
-    return `<div class="meter ${level}" title="${esc(tip)}">
+    return `<div class="meter ${level}${flash ? ' flash' : ''}" title="${esc(tip)}">
       <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${kind === 'weekly' && limit.resetsAt && leftText(limit.resetsAt) ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}">${leftText(limit.resetsAt)}</span>` : ''}${sv ? `<span class="split-tag" aria-hidden="true"><i></i>${sv.others}% others</span>` : ''}<span class="pct">${p}%</span></div>
       <div class="bar${sv ? ' split' : ''}" role="progressbar" aria-label="${label}${sv ? `: ${sv.aria}` : ''}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100">${sv ? `<i style="width:${sv.mineW}%"></i><i class="others" style="width:${sv.othersW}%"></i>` : `<i style="width:${clamp(p)}%"></i>`}</div>
     </div>`;
@@ -1243,10 +1307,36 @@
     </div>`;
   }
 
+  /**
+   * A login that needs renewing is never renewed by a refresh, only by a deliberate click here ("Renew login"):
+   * starting Claude renews it, and a renewal that is cut off or refused signs the account out. A login that has
+   * ended or has no tokens cannot be renewed: it needs a sign-in.
+   */
+  function idleNote(a, lv) {
+    const k = esc(a.key);
+    if (lv.idle === 'busy') return `<p class="note">Claude is updating this login right now. <button class="link" data-act="refreshUsage" data-key="${k}" aria-label="Retry usage check for ${esc(a.label)}">Retry</button></p>`;
+    if (lv.idle === 'empty' || lv.ended) {
+      const why = lv.idle === 'empty' ? 'This login has no tokens.' : 'This login has ended and cannot be renewed.';
+      return `<p class="note warn-note fail">${I.warn}<span>${why} Sign in again to see its usage.</span> <button class="link" data-act="signIn" data-key="${k}">Sign in</button></p>`;
+    }
+    const wait = lv.renewWait === 'waking' ? ' The PC just woke up: wait a few minutes first.' : lv.renewWait === 'offline' ? " Claude's sign-in server did not answer: check the network first." : '';
+    return `<p class="note" title="Starts Claude once to renew the login. Never done by a refresh, because a renewal that is cut off signs the account out.">This login is idle. Checking would renew it.${wait} <button class="link" data-act="renewLogin" data-key="${k}">Renew login</button></p>`;
+  }
+
+  /** Why a refresh failed, in plain words, with the raw message on hover and a Retry button. */
+  function failNote(a, lv, hasNumbers) {
+    const why = lv.reason || { text: 'Unknown error' };
+    const retry = lv.checking
+      ? '<button class="link" disabled>Retrying...</button>'
+      : `<button class="link" data-act="refreshUsage" data-key="${esc(a.key)}" aria-label="Retry usage check for ${esc(a.label)}">Retry</button>`;
+    return `<p class="note warn-note fail" title="${esc(`Claude said: ${lv.error}`)}">${I.warn}<span>${esc(why.text)}.${hasNumbers ? ' Showing the last saved numbers.' : ''}</span> ${retry}</p>`;
+  }
+
   function renderUsage() {
     const a = selected();
     const body = $('#limits');
     $('#usage-head').innerHTML = '';
+    body.classList.remove('checking');
     if (!a) {
       body.innerHTML = '<p class="note">Add an account with the + button.</p>';
       return;
@@ -1269,6 +1359,12 @@
 
     const u = a.usage;
     const lv = a.live || {};
+    const fresh = lv.result && Date.now() - lv.result.at < NOTE_HOLD_MS ? lv.result : null; // the answer that just came
+    const upToDate = Boolean(fresh && fresh.manual && !fresh.changed.length);
+    const firstShown = Boolean(fresh && flashed.get(a.key) !== fresh.at); // flash once per answer, not on every redraw
+    if (fresh) flashed.set(a.key, fresh.at);
+    const moved = (m) => Boolean(firstShown && fresh.changed.includes(m));
+    body.classList.toggle('checking', Boolean(u && lv.checking)); // the old numbers stay, shimmering, until the answer
     const relayOn = state.relay === 'on' || state.relay === 'chatTab';
     const isLiveNow = Boolean(u && u.live && Date.now() - u.fetchedAt < 30 * 60 * 1000);
     const ageTip =
@@ -1282,16 +1378,15 @@
       (lv.checkedAt ? `
 Last asked Claude: ${new Date(lv.checkedAt).toLocaleTimeString()}` : '');
     // Freshness and refresh live in the section header, so the body is only the numbers.
-    $('#usage-head').innerHTML = `${isLiveNow ? '<span class="live-dot" aria-label="live" title="Live"></span>' : ''}${u && u.fetchedAt ? `<span class="age" data-ago-short="${u.fetchedAt}" title="${esc(`Updated ${agoLong(u.fetchedAt)}. ${ageTip}`)}">${ago(u.fetchedAt)}</span>` : ''}<button class="icon-btn sync ${lv.checking ? 'spin' : ''}" data-act="refreshUsage" data-key="${esc(a.key)}" title="Check usage now" aria-label="Check usage now"${lv.checking ? ' disabled' : ''}>${I.sync}</button>`;
-    if (lv.idle === 'expired') html += `<p class="note" title="Checking would make Claude renew the login in the background, and a refused renewal signs the account out.">Idle: this login's access token has run out, so automatic checks are paused. Press refresh or use the account to renew it.</p>`;
-    else if (lv.idle === 'empty') html += `<p class="note warn-note">This login has no tokens. Sign in again to see its usage.</p>`;
-    else if (lv.error) html += `<p class="note warn-note" title="${esc(lv.error)}">Could not refresh just now. Showing the last saved numbers.</p>`;
+    $('#usage-head').innerHTML = `${isLiveNow ? '<span class="live-dot" aria-label="live" title="Live"></span>' : ''}${u && u.fetchedAt ? `<span class="age" data-ago-short="${u.fetchedAt}"${upToDate ? ` data-hold="up to date" data-hold-until="${fresh.at + NOTE_HOLD_MS}"` : ''} title="${esc(`Updated ${agoLong(u.fetchedAt)}. ${ageTip}`)}">${upToDate ? 'up to date' : ago(u.fetchedAt)}</span>` : ''}<button class="icon-btn sync ${lv.checking ? 'spin' : ''}" data-act="refreshUsage" data-key="${esc(a.key)}" title="Check usage now" aria-label="Check usage now"${lv.checking ? ' disabled' : ''}>${I.sync}</button>`;
+    if (lv.idle) html += idleNote(a, lv);
+    else if (lv.error) html += failNote(a, lv, Boolean(u));
     if (!u) {
       html += `<p class="note">${lv.checking ? 'Asking Claude for usage…' : 'No usage yet. It appears after your first message with this account.'}</p>`;
     } else {
       const split = u.breakdown && u.breakdown.length ? `This week: ${u.breakdown.map((b) => `${b.name} ${b.percent}%`).join(', ')}` : '';
-      html += meter('Session', u.session, 'session', 'The 5-hour limit', a.split && a.split.session);
-      html += meter('Week', u.weekly, 'weekly', ['The 7-day limit', split].filter(Boolean).join('\n'), a.split && a.split.weekly);
+      html += meter('Session', u.session, 'session', 'The 5-hour limit', a.split && a.split.session, moved('session'));
+      html += meter('Week', u.weekly, 'weekly', ['The 7-day limit', split].filter(Boolean).join('\n'), a.split && a.split.weekly, moved('weekly'));
       html += sessionsGraph(a);
       if (u.extra) {
         const pct = u.extra.percent != null ? u.extra.percent : u.extra.limit ? (u.extra.used / u.extra.limit) * 100 : 0;
@@ -1516,6 +1611,7 @@ Output: ${num(r.output)} tokens`;
     renderUsage();
     renderUsageMore();
     applyClosed();
+    announceRun();
   }
 
   /** Updates times and "active" dots in place, without redrawing (keeps hover and focus). */
@@ -1526,7 +1622,9 @@ Output: ${num(r.output)} tokens`;
     document.querySelectorAll('[data-reset-short]').forEach((el) => (el.textContent = `resets ${resetShort(el.dataset.resetShort)}`));
     document.querySelectorAll('[data-left]').forEach((el) => (el.textContent = leftText(el.dataset.left)));
     document.querySelectorAll('[data-until]').forEach((el) => (el.textContent = untilShort(el.dataset.until)));
-    document.querySelectorAll('[data-ago-short]').forEach((el) => (el.textContent = ago(Number(el.dataset.agoShort))));
+    document.querySelectorAll('[data-ago-short]').forEach((el) => (el.textContent = el.dataset.hold && Date.now() < Number(el.dataset.holdUntil) ? el.dataset.hold : ago(Number(el.dataset.agoShort))));
+    document.querySelectorAll('.rs.done').forEach((el) => el.classList.toggle('gone', Date.now() - Number(el.dataset.doneAt) >= DONE_SHOW_MS));
+    document.querySelectorAll('.refresh-sum').forEach((el) => (el.hidden = Date.now() >= Number(el.dataset.hideAt)));
     document.querySelectorAll('.sess').forEach((el) => {
       const dot = el.querySelector('.sdot');
       dot.classList.toggle('live', Date.now() - Number(el.dataset.mtime) < ACTIVE_MS);
@@ -1556,8 +1654,24 @@ Output: ${num(r.output)} tokens`;
       case 'newSession': return send('newSession', { key });
       case 'refreshAll': {
         el.classList.add('spin');
+        lastRefreshClick = Date.now();
+        return send('refreshAll'); // the button stays: while a run goes it stops the run
+      }
+      case 'stopRefresh': return Date.now() - lastRefreshClick < STOP_GUARD_MS ? undefined : send('stopRefresh'); // a double click is not a Stop
+      case 'renewLogin': {
         el.disabled = true;
-        return send('refreshAll');
+        el.textContent = 'Renewing...';
+        return send('renewLogin', { key });
+      }
+      case 'retryFailed': {
+        let keys = [];
+        try {
+          keys = JSON.parse(el.dataset.keys || '[]');
+        } catch {
+          keys = [];
+        }
+        lastRefreshClick = Date.now();
+        return send('refreshAll', { keys });
       }
       case 'refreshUsage': {
         el.classList.add('spin');

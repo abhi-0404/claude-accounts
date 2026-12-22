@@ -9,7 +9,6 @@
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { execFile } = require('child_process');
 const autostart = require('./autostart');
 const lib = require('./lib');
 
@@ -22,6 +21,8 @@ const START_CUTOFF_MS = 2 * MIN; // no new message is started this close to the 
 const FRESH_PLAN_MS = 10 * MIN; // a plan this young is trusted: no live check
 const CONFIRM_DELAY_MS = 20 * 1000; // Claude shows the window a message began after a short delay
 const GAP_MS = 1000;
+const WAKE_GAP_MS = lib.RUNNER_WAKE_GAP_MS; // a scheduled run missed (the beat is written at the start and the end of each): the PC slept or was off
+const RUN_LIMIT_MS = 9 * MIN; // the scheduled task stops a run after 10 minutes (bgtask.js)
 
 const accountKey = (a) => lib.normalizeDir(a.configDir);
 const short = (e) => String((e && e.message) || e || 'failed').split('\n')[0].slice(0, 200);
@@ -113,7 +114,7 @@ const savedPlan = (d, key) => (d.state.get('agentPlans') || {})[key] || null;
 /** Live usage, when the login can stand a check: kept for the next runs, so they do not ask again. */
 async function checkLive(d, r) {
   const dir = r.account.configDir;
-  if (d.noFetch || lib.autoCheckBlock(d.login(dir), d.now()) !== '') return null; // an expiring login must not be renewed by a background check
+  if (d.noFetch || lib.autoCheckBlock(d.login(dir), d.now(), lib.BACKGROUND_MARGIN_MS) !== '') return null; // an expiring login must not be renewed by a background check
   let plan;
   try {
     plan = await d.fetchPlan(dir, d.claudePath);
@@ -271,15 +272,39 @@ async function sendOne(d, r, item, forget, deadline) {
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
   const note = (rec) => d.state.set('autoStartTried', (cur) => ({ ...(cur || {}), [key]: { at: d.now(), ...rec } }));
-  const job = async ({ child }) => {
+  // A login whose access token ran out is renewed by this message: not right after a wake or with no network (a
+  // renewal whose answer is lost uses up the renewal key, and the next renewal is refused: the login is emptied).
+  const needsRenewal = () => lib.autoCheckBlock(d.login(account.configDir), d.now(), lib.BACKGROUND_MARGIN_MS) === 'expired';
+  const waitFor = async () => {
+    const wait = d.renewalBlock ? await d.renewalBlock() : '';
+    if (!wait) return '';
+    quiet(d, `${label}: wait not noted`, () => note({ ok: false, transient: true })); // tried again in 10 minutes
+    return `its login needs renewing and ${wait === 'waking' ? 'the PC woke a moment ago' : "Claude's sign-in server did not answer"}`;
+  };
+  const gated = needsRenewal();
+  if (gated) {
+    const wait = await waitFor();
+    if (wait) return skip(wait);
+  }
+  const job = async ({ child, hold = () => {} }) => {
     const busy = why(d, key, newer(newer(r.plan, await d.readPlan(account.configDir)), savedPlan(d, key))); // again: waiting for the account's lock may have taken a while
     if (busy) return { reason: busy };
+    // The token may have come close to running out while this waited for the account's lock.
+    const patient = needsRenewal();
+    if (patient && d.patientBusy && d.patientBusy(account.configDir)) {
+      quiet(d, `${label}: wait not noted`, () => note({ ok: false, transient: true })); // tried again in 10 minutes
+      return { reason: 'a renewal of its login started earlier is still running' };
+    }
+    if (patient && !gated) {
+      const wait = await waitFor();
+      if (wait) return { reason: wait };
+    }
     try {
       note({ ok: null, pending: true }); // before sending: an editor must not send a second one while this one runs
     } catch (e) {
       return { reason: `not sent, the shared file is busy (${short(e)})` };
     }
-    const res = await d.exec(d.claudePath, autostart.messageArgs(), env, child);
+    const res = await d.exec(d.claudePath, autostart.messageArgs(), env, child, { patient, hold, dir: account.configDir }); // patient: never killed while it may be renewing
     const answered = autostart.answerError(res.stdout);
     if (answered) {
       quiet(d, `${label}: failure not noted`, () => note({ ok: false })); // Claude said no (a used-up limit): not tried again for a while
@@ -375,6 +400,26 @@ function realDeps(args) {
   const logFile = path.join(args.data, 'agent.log');
   const stamp = (msg) => `${new Date().toISOString()} ${msg}`;
   const state = shared.values(path.join(args.data, 'state.json'));
+  // Runs every 5 minutes: a longer gap since the last run means the PC slept or was off (see lib.beat).
+  const beatFile = path.join(args.data, 'agent-beat');
+  let lastRun = 0;
+  try {
+    lastRun = Number(fs.readFileSync(beatFile, 'utf8')) || 0;
+  } catch {
+    // first run
+  }
+  let woke = lib.beat({ beatAt: lastRun }, Date.now(), WAKE_GAP_MS);
+  const writeBeat = () => {
+    if (args.dryRun) return;
+    try {
+      fs.writeFileSync(beatFile, String(Date.now()));
+    } catch {
+      // the data folder is not writable: wake detection is a convenience
+    }
+  };
+  writeBeat();
+  const running = new Set(); // patient Claude runs still going: the run waits for them before it ends (see main)
+  const startedAt = Date.now();
   const d = {
     now: Date.now,
     state,
@@ -386,20 +431,45 @@ function realDeps(args) {
         'agent-usage',
         (tools) => {
           // Waiting for the account's lock may have taken a while: the login may be about to expire by now.
-          if (lib.autoCheckBlock(lib.loginState(dir), Date.now()) !== '') throw new Error('the login is about to expire');
+          if (lib.autoCheckBlock(lib.loginState(dir), Date.now(), lib.BACKGROUND_MARGIN_MS) !== '') throw new Error('the login is about to expire');
           return live.fetchUsageOnce(dir, claudePath, tools);
         },
         { maxWaitMs: 60 * 1000 }
       ).then((answer) => live.planFromLive(answer)),
     exclusive: once.exclusive,
-    exec: (claudePath, cmdArgs, env, child) =>
+    renewalBlock: async () => lib.renewalBlock({ now: Date.now(), wokeAt: woke.wokeAt, online: await lib.probeOnline() }),
+    patientBusy: (dir) => lib.patientRunning(lib.patientFile(args.data, dir)),
+    exec: (claudePath, cmdArgs, env, child, { patient = false, hold = () => {}, dir = '' } = {}) =>
       new Promise((resolve) => {
-        const proc = execFile(claudePath, cmdArgs, { env, timeout: 90000, windowsHide: true }, (error, stdout) => resolve({ error, stdout: String(stdout || '') }));
+        // A patient wait stops in time for the scheduled task's limit; Claude itself runs on (it was started detached).
+        const waitMs = Math.max(30 * 1000, Math.min(lib.PATIENT_MS, startedAt + RUN_LIMIT_MS - Date.now()));
+        const proc = lib.runClaude(claudePath, cmdArgs, { env, timeoutMs: 90000, patient, waitMs, pidFile: patient ? lib.patientFile(args.data, dir) : '' }, (error, stdout) => resolve({ error, stdout: String(stdout || '') }));
         child(proc);
+        if (!patient) return;
+        hold(proc.exited, 2 * lib.PATIENT_MS); // the account's lock stays until Claude has really ended
+        running.add(proc.exited);
+        proc.exited.then(() => running.delete(proc.exited));
       }),
+    /** At the end of a run: waits (up to budgetMs) for patient runs still going, then beats again. */
+    finish: async (budgetMs) => {
+      if (running.size) {
+        let timer;
+        await Promise.race([Promise.all([...running]), new Promise((r) => (timer = setTimeout(r, budgetMs)))]);
+        clearTimeout(timer);
+      }
+      writeBeat();
+    },
     claim: autostart.claim,
     locksDir: path.join(args.data, 'locks'),
-    sleep: (ms) => new Promise((r) => setTimeout(r, ms)),
+    // A wait that ends a minute or more late means the PC slept meanwhile: the network may still be reconnecting.
+    sleep: (ms) =>
+      new Promise((r) => {
+        const from = Date.now();
+        setTimeout(() => {
+          if (Date.now() - from - ms > MIN) woke = { ...woke, wokeAt: Date.now() };
+          r();
+        }, ms);
+      }),
     env: process.env,
     dryRun: args.dryRun,
     noFetch: args.noFetch,
@@ -429,10 +499,13 @@ async function main(argv) {
     return 2;
   }
   args.data = path.resolve(args.data);
+  const started = Date.now();
   const release = args.dryRun ? () => {} : acquireLock(path.join(args.data, 'locks'));
   if (!release) return 0; // another run is working
+  let d = null;
   try {
-    await runAgent(realDeps(args));
+    d = realDeps(args);
+    await runAgent(d);
     return 0;
   } catch (e) {
     const line = `${new Date().toISOString()} failed: ${short(e)}`;
@@ -444,6 +517,9 @@ async function main(argv) {
     }
     return 1;
   } finally {
+    // A Claude left running (it may be renewing a login) is waited for: it was started detached, so it is not
+    // stopped when this run ends, but the locks stay right while it lives.
+    if (d) await d.finish(Math.max(0, started + RUN_LIMIT_MS - Date.now())).catch(() => {});
     release();
   }
 }

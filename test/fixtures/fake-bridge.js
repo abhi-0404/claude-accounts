@@ -35,10 +35,18 @@ process.stdin.on('data', (d) => {
       selected = m.params.arguments.deviceId;
       reply(text('ok'));
     } else if (m.params.name === 'tabs_context_mcp') reply(text('{"tabId": 7}'));
+    else if (m.params.name === 'slow_call') setTimeout(() => reply(text('slow done')), 400); // like a call that renews the login first
     else {
       used = true;
       reply(text(`${m.params.name} on ${selected} ${JSON.stringify(m.params.arguments)}`));
     }
   }
 });
-process.stdin.on('end', () => process.exit(0));
+// FAKE_FINISH: like a bridge finishing a renewal after its input ended, then saying so in that file.
+process.stdin.on('end', () => {
+  if (!process.env.FAKE_FINISH) return process.exit(0);
+  return setTimeout(() => {
+    fs.writeFileSync(process.env.FAKE_FINISH, 'finished');
+    process.exit(0);
+  }, 500);
+});

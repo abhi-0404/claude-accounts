@@ -2,6 +2,7 @@
 const os = require('os');
 const path = require('path');
 const lib = require('./lib');
+const refresh = require('./refresh');
 
 const MAX_SESSIONS = 400;
 const capitalize = (s) => (s ? s.charAt(0).toUpperCase() + s.slice(1) : '');
@@ -45,6 +46,12 @@ function modelRows(rows) {
   return [...byName.values()].sort((x, y) => y.total - x.total);
 }
 
+/** An account's live check as the panel gets it: the raw error plus what it means in plain words. */
+function liveView(info) {
+  const lv = info || { checking: false, checkedAt: 0, error: null };
+  return lv.error ? { ...lv, reason: refresh.friendlyReason(lv.error) } : lv;
+}
+
 /**
  * @param {object} input
  * @param {{label:string, group:string, configDir:string}[]} input.accounts
@@ -83,7 +90,7 @@ function buildState(input) {
       histKey: histKey(a),
       accountId: (input.accountIds && input.accountIds.get(key(a))) || '',
       usage: plans.get(key(a)) || null,
-      live: liveInfo.get(key(a)) || { checking: false, checkedAt: 0, error: null },
+      live: liveView(liveInfo.get(key(a))),
       weekly: (input.weekly && input.weekly.get(key(a))) || null,
       split: (input.splits && input.splits.get(key(a))) || null, // { session, weekly }: { mine, others } in points (attribution.js)
     };

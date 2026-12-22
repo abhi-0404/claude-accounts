@@ -7,12 +7,19 @@ const shared = require('./shared');
 
 const norm = (d) => String(d || '').trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 
-/** Rows for the view: browsers (connected, or closed but linked), each with its linked accounts. */
-function rows(found, links, accounts, holder = () => null) {
+// How a linked browser of an owner that was not asked is shown, by chromeLink.ownerIdle's reason.
+const NOT_ASKED = { idle: 'not checked (login idle)', soon: 'not checked (login renews soon)', empty: 'not checked (signed out)', busy: 'not checked (login being updated)' };
+const notAsked = (why) => NOT_ASKED[why] || NOT_ASKED.idle;
+
+/**
+ * Rows for the view: browsers (connected, or closed but linked), each with its linked accounts. idle(dir): why an
+ * owner was not asked ('' when it was, see chromeLink.ownerIdle), so its linked browsers are not called closed.
+ */
+function rows(found, links, accounts, holder = () => null, idle = () => '') {
   const label = (dir) => (accounts.find((a) => norm(a.dir) === norm(dir)) || { label: path.basename(dir) }).label;
   const same = (b, l) => b.deviceId === l.deviceId && norm(b.owner) === norm(l.owner);
   const out = found.map((b) => ({ ...b, connected: true }));
-  for (const l of links) if (!out.some((b) => same(b, l))) out.push({ owner: l.owner, ownerLabel: label(l.owner), deviceId: l.deviceId, name: l.name, connected: false });
+  for (const l of links) if (!out.some((b) => same(b, l))) out.push({ owner: l.owner, ownerLabel: label(l.owner), deviceId: l.deviceId, name: l.name, connected: false, ...(idle(l.owner) ? { idle: idle(l.owner) } : {}) });
   return out.map((b) => ({ ...b, usedBy: holder(b), links: links.filter((l) => same(b, l)).map((l) => ({ ...l, label: label(l.account) })) }));
 }
 
@@ -22,8 +29,12 @@ function register({ vscode, log, accounts, home, script }) {
   let found = null;
   let problems = [];
   let loading = null;
+  let idle = new Map(); // owner -> why it was not asked: asking starts Claude's bridge, which would renew an idle login
   const look = () => {
-    loading = loading || chromeLink.allBrowsers(accounts()).then((r) => {
+    const all = accounts();
+    idle = new Map(all.map((a) => [norm(a.dir), chromeLink.ownerIdle(a.dir)]).filter(([, why]) => why));
+    for (const a of all) if (idle.has(norm(a.dir))) log.info(`browsers: ${a.label} not asked: ${chromeLink.idleText(a.label, idle.get(norm(a.dir)))}`);
+    loading = loading || chromeLink.allBrowsers(all.filter((a) => !idle.has(norm(a.dir)))).then((r) => {
       found = r.browsers;
       problems = r.problems;
       for (const p of problems) log.warn(`browsers: ${p}`);
@@ -35,7 +46,7 @@ function register({ vscode, log, accounts, home, script }) {
   const current = () => rows(found || [], chromeLink.readLinks(home()), accounts(), (b) => {
     const s = broker.status(`chrome-${b.deviceId}`, { dir: path.join(shared.dataDir(home()), 'locks', 'chrome') });
     return s.holder ? s.holder.owner : null;
-  });
+  }, (dir) => idle.get(norm(dir)) || '');
   const item = (label, o = {}) => Object.assign(new vscode.TreeItem(label, o.open ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None), o);
 
   const provider = {
@@ -51,8 +62,8 @@ function register({ vscode, log, accounts, home, script }) {
         id: `${norm(row.owner)}|${row.deviceId}`,
         open: row.links.length > 0,
         contextValue: 'browser',
-        description: `${row.connected ? 'connected' : 'closed'} as ${row.ownerLabel}${row.usedBy ? `, in use by ${row.usedBy}` : ''}`,
-        tooltip: `${row.name}\nExtension signed in to: ${row.ownerLabel}\nLinked accounts: ${row.links.map((l) => l.label).join(', ') || 'none'}`,
+        description: `${row.connected ? 'connected' : row.idle ? notAsked(row.idle) : 'closed'} as ${row.ownerLabel}${row.usedBy ? `, in use by ${row.usedBy}` : ''}`,
+        tooltip: `${row.name}\nExtension signed in to: ${row.ownerLabel}\nLinked accounts: ${row.links.map((l) => l.label).join(', ') || 'none'}${row.idle ? `\nNot asked: ${chromeLink.idleText(row.ownerLabel, row.idle)}.` : ''}`,
         iconPath: new vscode.ThemeIcon(row.connected ? 'globe' : 'circle-slash'),
       }));
     },
@@ -99,4 +110,4 @@ function register({ vscode, log, accounts, home, script }) {
   };
 }
 
-module.exports = { register, rows };
+module.exports = { register, rows, notAsked };

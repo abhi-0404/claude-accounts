@@ -135,3 +135,11 @@ test('a passed reset counts as of the reset: numbers read after it win, and olde
   assert.equal(choosePlan(newer, plan).weekly.percent, 31);
   assert.equal(choosePlan(plan, old).session.percent, 0, 'the saved copy from before the reset stays out');
 });
+
+test('a patient client (Renew login) waits at least 3 minutes at start, for the answer and before it would stop Claude', () => {
+  const { UsageClient } = require('../live');
+  const quick = new UsageClient('', 'claude');
+  const patient = new UsageClient('', 'claude', { patient: true });
+  assert.ok(quick.startMs <= 30000 && quick.requestMs <= 15000 && quick.graceMs <= 15000, 'normal checks keep their short limits');
+  for (const ms of [patient.startMs, patient.requestMs, patient.graceMs]) assert.ok(ms >= 3 * 60 * 1000);
+});

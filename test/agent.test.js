@@ -551,3 +551,108 @@ test('the dry run ends with one summary line per account', async (t) => {
   assert.match(lines.find((l) => l.includes('Acc B')), /would send now/);
   assert.match(lines.find((l) => l.includes('Acc C')), /not handled, login is empty/);
 });
+
+test('a login that needs renewing is not renewed by an auto-start right after a wake or offline: tried again in 10 minutes', async (t) => {
+  for (const wait of ['waking', 'offline']) {
+    const r = rig(t);
+    r.deps.login = () => ({ expiresAt: T0 - 2 * H, hasTokens: true }); // idle for hours: the message would renew it
+    let asked = 0;
+    r.deps.renewalBlock = async () => {
+      asked += 1;
+      return wait;
+    };
+    const out = await agent.runAgent(r.deps);
+    assert.equal(r.sends.length, 0, `${wait}: Claude was not started`);
+    assert.ok(asked >= 1);
+    assert.equal(out.sent.length, 0);
+    assert.equal(r.tried()[KEY].ok, false);
+    assert.equal(r.tried()[KEY].transient, true, `${wait}: a passing reason, so it is tried again soon`);
+    assert.ok(r.said.some((m) => /its login needs renewing/.test(m)), r.said.join('\n'));
+  }
+});
+
+test('a login that needs renewing is sent once the network is settled; a fresh login never asks', async (t) => {
+  const r = rig(t);
+  r.deps.login = () => ({ expiresAt: T0 - 2 * H, hasTokens: true });
+  r.deps.renewalBlock = async () => '';
+  await agent.runAgent(r.deps);
+  assert.equal(r.sends.length, 1);
+  const fresh = rig(t);
+  fresh.deps.renewalBlock = async () => assert.fail('a fresh login needs no renewal check');
+  await agent.runAgent(fresh.deps);
+  assert.equal(fresh.sends.length, 1);
+});
+
+test('a message that may renew the login is sent patiently (never killed); a fresh login is sent as before', async (t) => {
+  const seen = [];
+  for (const login of [{ expiresAt: T0 - 2 * H, hasTokens: true }, { expiresAt: T0 + 7 * MIN, hasTokens: true }, { expiresAt: T0 + 24 * H, hasTokens: true }]) {
+    const r = rig(t);
+    r.deps.login = () => login;
+    r.deps.renewalBlock = async () => '';
+    r.deps.exec = async (claudePath, args, env, child, opts = {}) => {
+      seen.push(Boolean(opts.patient));
+      assert.equal(typeof opts.hold, 'function', 'the lock can be kept until Claude has ended');
+      return { error: null, stdout: '{"type":"result","is_error":false,"result":"ok"}' };
+    };
+    await agent.runAgent(r.deps);
+  }
+  assert.deepEqual(seen, [true, true, false], 'idle, within 10 minutes of running out, fresh');
+});
+
+test('a login that comes close to running out while the run waits for its lock is held back too', async (t) => {
+  const r = rig(t);
+  let locked = false;
+  r.deps.login = () => (locked ? { expiresAt: T0 + 3 * MIN, hasTokens: true } : { expiresAt: T0 + 24 * H, hasTokens: true });
+  const job = r.deps.exclusive;
+  r.deps.exclusive = (dir, owner, fn, opts) => {
+    locked = true;
+    return job(dir, owner, fn, opts);
+  };
+  r.deps.renewalBlock = async () => 'waking';
+  const out = await agent.runAgent(r.deps);
+  assert.equal(r.sends.length, 0, 'Claude was not started');
+  assert.equal(out.sent.length, 0);
+  assert.equal(r.tried()[KEY].transient, true, 'tried again in 10 minutes');
+});
+
+test('the runner sees a wake: a beat older than 7 minutes, or a wait that ended a minute late; the beat is written again at the end', async (t) => {
+  const data = fs.mkdtempSync(path.join(os.tmpdir(), 'ca-agent-beat-'));
+  t.after(() => fs.rmSync(data, { recursive: true, force: true }));
+  const was = process.env.HTTPS_PROXY;
+  process.env.HTTPS_PROXY = 'https://proxy.invalid:1'; // the network check then answers "unknown, allowed" without the network
+  t.after(() => (was === undefined ? delete process.env.HTTPS_PROXY : (process.env.HTTPS_PROXY = was)));
+  const beat = path.join(data, 'agent-beat');
+  fs.writeFileSync(beat, String(Date.now() - 8 * MIN));
+  assert.equal(await agent.realDeps({ data, claude: '', dryRun: false }).renewalBlock(), 'waking', 'one run missed: the PC slept');
+  fs.writeFileSync(beat, String(Date.now() - 4 * MIN));
+  const d = agent.realDeps({ data, claude: '', dryRun: false });
+  assert.equal(await d.renewalBlock(), '', 'the last run was 4 minutes ago: awake');
+  const realNow = Date.now;
+  t.after(() => (Date.now = realNow));
+  const slept = d.sleep(20);
+  Date.now = () => realNow() + 2 * MIN; // the PC slept during the wait
+  await slept;
+  Date.now = realNow;
+  assert.equal(await d.renewalBlock(), 'waking', 'a wait that ended late');
+  fs.rmSync(beat);
+  await d.finish(1000);
+  assert.ok(fs.existsSync(beat), 'beat again at the end of the run');
+});
+
+test('a renewal started earlier for the account and still running is not joined by a second one: tried again in 10 minutes', async (t) => {
+  const r = rig(t);
+  r.deps.login = () => ({ expiresAt: T0 - 2 * H, hasTokens: true });
+  r.deps.renewalBlock = async () => '';
+  const asked = [];
+  r.deps.patientBusy = (dir) => asked.push(dir) > 0;
+  const out = await agent.runAgent(r.deps);
+  assert.equal(r.sends.length, 0, 'Claude was not started');
+  assert.equal(out.sent.length, 0);
+  assert.deepEqual([...new Set(asked)], [DIR]);
+  assert.equal(r.tried()[KEY].transient, true);
+  assert.ok(r.said.some((m) => /still running/.test(m)), r.said.join('\n'));
+  const fresh = rig(t);
+  fresh.deps.patientBusy = () => assert.fail('a fresh login starts no patient run');
+  await agent.runAgent(fresh.deps);
+  assert.equal(fresh.sends.length, 1);
+});

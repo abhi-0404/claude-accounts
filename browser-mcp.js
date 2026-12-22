@@ -16,6 +16,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const broker = require('./broker');
+const lib = require('./lib');
 
 const VERSION = '0.1.0';
 const RESULT_CAP = 1500; // characters of answer handed back to the caller
@@ -71,6 +72,9 @@ function workerArgs({ model, maxTurns }) {
 }
 
 const children = new Set(); // browsing runs still going, stopped if this server goes away
+// A run stopped early (cancel, time limit) may be renewing the profile's login: stopped halfway, the single-use renewal
+// key is used up and the next renewal signs the account out. So it gets this long to end by itself first.
+const STOP_GRACE_MS = lib.END_GRACE_MS;
 
 function killTree(child, sync = false) {
   if (!child || child.exitCode !== null) return;
@@ -104,21 +108,25 @@ function parseResult(stdout) {
   return null;
 }
 
-/** Runs one task. Resolves { status, text, turns, cost } and never rejects. */
-function runWorker({ claude, profile, task, model, maxTurns, timeoutMs, signal, onStart }) {
+/**
+ * Runs one task. Resolves { status, text, turns, cost } and never rejects. A cancelled or timed-out run answers at
+ * once, with exited: a promise that ends when its Claude has (it gets graceMs to end by itself, see STOP_GRACE_MS).
+ */
+function runWorker({ claude, profile, task, model, maxTurns, timeoutMs, signal, onStart, graceMs = STOP_GRACE_MS }) {
   return new Promise((resolve) => {
     let out = '';
     let err = '';
     let settled = false;
     let why = null;
     let timer = null;
+    let killTimer = null;
     let onAbort = null;
     const finish = (v) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (signal && onAbort) signal.removeEventListener('abort', onAbort);
-      if (child) children.delete(child);
+      if (child && !v.exited) children.delete(child);
       resolve(v);
     };
     const cwd = path.join(os.homedir(), '.claude-accounts', 'browser-work');
@@ -139,21 +147,27 @@ function runWorker({ claude, profile, task, model, maxTurns, timeoutMs, signal, 
     } catch (e) {
       return finish({ status: 'error', text: `could not start Claude: ${e.message}` });
     }
-    timer = setTimeout(() => {
-      why = 'timeout';
-      killTree(child);
-    }, timeoutMs);
-    onAbort = () => {
-      why = 'cancelled';
-      killTree(child);
+    const stopSoon = (reason) => {
+      if (why) return;
+      why = reason;
+      // Its input ended when the task was written: it is given graceMs to end, then stopped.
+      killTimer = setTimeout(() => killTree(child), graceMs);
+      const exited = new Promise((r) => child.once('close', () => r()));
+      finish(reason === 'timeout' ? { status: 'timeout', text: `stopped after ${Math.round(timeoutMs / 60000)} min`, exited } : { status: 'cancelled', text: 'cancelled by the caller', exited });
     };
-    if (signal) signal.addEventListener('abort', onAbort);
+    timer = setTimeout(() => stopSoon('timeout'), timeoutMs);
+    onAbort = () => stopSoon('cancelled');
+    if (signal) {
+      if (signal.aborted) stopSoon('cancelled');
+      else signal.addEventListener('abort', onAbort);
+    }
     child.stdout.on('data', (d) => (out += d));
     child.stderr.on('data', (d) => (err = (err + d).slice(-2000)));
     child.on('error', (e) => finish({ status: 'error', text: `could not start Claude (${claude}): ${e.message}` }));
     child.on('close', (code) => {
-      if (why === 'timeout') return finish({ status: 'timeout', text: `stopped after ${Math.round(timeoutMs / 60000)} min` });
-      if (why === 'cancelled') return finish({ status: 'cancelled', text: 'cancelled by the caller' });
+      clearTimeout(killTimer);
+      children.delete(child);
+      if (why) return undefined; // answered when it was stopped
       const j = parseResult(out);
       if (!j) return finish({ status: 'error', text: `Claude exited (${code}) without a result: ${(err || out).trim().split('\n').slice(-3).join(' ').slice(0, 400)}` });
       const turns = j.num_turns;
@@ -215,6 +229,25 @@ function statusText(o, now = Date.now()) {
     .join('\n');
 }
 
+// Wake detection for renewals (lib.beat): serve() beats every minute; a longer gap means the PC slept.
+let wake = { beatAt: Date.now(), wokeAt: 0 };
+const awake = () => (wake = lib.beat(wake));
+
+/**
+ * Why a run must not start for this profile's login now, or ''. A run renews a login whose access token has run out
+ * (or runs out during the run): not right after a wake or with no network (see lib.renewalBlock). A signed-out
+ * login or one being rewritten is not started either. o.renewalBlock: for tests.
+ */
+async function loginGate(o, profile) {
+  const block = lib.autoCheckBlock(lib.loginState(profile.dir), Date.now(), lib.BACKGROUND_MARGIN_MS);
+  if (block === 'empty') return `The ${profile.label} login is signed out. Sign it in again in Claude Accounts, then try again.`;
+  if (block === 'busy') return `The ${profile.label} login is being updated right now. Try again in a minute.`;
+  if (block !== 'expired') return '';
+  const wait = o.renewalBlock ? await o.renewalBlock() : lib.renewalBlock({ wokeAt: awake().wokeAt, online: await lib.probeOnline() });
+  if (!wait) return '';
+  return `The ${profile.label} login needs renewing, and ${wait === 'waking' ? 'the PC woke less than 3 minutes ago' : "Claude's sign-in server does not answer"}: renewing now could sign it out. Try again in a few minutes.`;
+}
+
 async function callBrowserTask(o, args, { progress, signal } = {}) {
   const task = String((args && args.task) || '').trim();
   if (!task) return textResult('browser_task needs a task.', true);
@@ -242,10 +275,16 @@ async function callBrowserTask(o, args, { progress, signal } = {}) {
   const started = Date.now();
   let r;
   try {
-    progress && progress(`Browsing on ${name} (${profile.label})`);
-    r = await runWorker({ claude: o.claude || 'claude', profile, task, model, maxTurns, timeoutMs, signal, onStart: (pid) => lock.note({ childPid: pid }) });
+    const held = await loginGate(o, profile); // looked at once the profile is free: the wait may have been long
+    if (held) r = { status: 'blocked', text: held };
+    else {
+      progress && progress(`Browsing on ${name} (${profile.label})`);
+      r = await runWorker({ claude: o.claude || 'claude', profile, task, model, maxTurns, timeoutMs, signal, graceMs: o.stopGraceMs, onStart: (pid) => lock.note({ childPid: pid }) });
+    }
   } finally {
-    lock.release();
+    // A stopped run may still be ending: the profile stays taken until its Claude is gone.
+    if (r && r.exited) r.exited.then(() => lock.release());
+    else lock.release();
   }
   const facts = [`status: ${r.status}`, `profile: ${name} (${profile.label})`, `waited ${secs(lock.waitedMs)}, took ${secs(Date.now() - started)}`];
   if (r.turns != null) facts.push(`${r.turns} turns`);
@@ -260,6 +299,8 @@ async function callBrowserTask(o, args, { progress, signal } = {}) {
 
 function serve(o, input = process.stdin, output = process.stdout) {
   const send = (msg) => output.write(JSON.stringify(msg) + '\n');
+  const beats = setInterval(awake, 60 * 1000);
+  if (beats.unref) beats.unref();
   const running = new Map(); // request id -> AbortController
   let buf = '';
   const handle = async (msg) => {
@@ -317,6 +358,7 @@ function serve(o, input = process.stdin, output = process.stdout) {
   });
   // The caller went away: stop any browsing so the lock is freed.
   input.on('end', () => {
+    clearInterval(beats);
     for (const c of running.values()) c.abort();
   });
 }
@@ -326,4 +368,4 @@ if (require.main === module) {
   serve(parseArgs(process.argv.slice(2)));
 }
 
-module.exports = { parseArgs, parseResult, workerArgs, workerEnv, toolList, callBrowserTask, runWorker, serve, statusText, WORKER_RULES };
+module.exports = { parseArgs, parseResult, workerArgs, workerEnv, toolList, callBrowserTask, runWorker, serve, statusText, loginGate, WORKER_RULES };

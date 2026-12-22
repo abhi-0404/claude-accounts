@@ -36,6 +36,7 @@ const connectors = require('./connectors');
 const projectContext = require('./context');
 const phone = require('./phone');
 const bgtask = require('./bgtask');
+const refresh = require('./refresh');
 
 const statusCache = new Map(); // account key -> claude auth status
 const planCache = new Map(); // account key -> plan usage
@@ -275,20 +276,43 @@ async function setupProjectContext() {
 let sharing = false;
 let sharedAt = 0;
 
-/** Runs Claude's own command for one account, so Claude does the writing of its settings. */
+const IDLE_NOT_CHECKED = 'not checked: the login is idle (its access token ran out). Use the account, or refresh it, then check again';
+
+/**
+ * Runs Claude's own command for one account, so Claude does the writing of its settings. opts.margin (work nobody
+ * asked for): the login is looked at again once the account's lock is held, and Claude is not started when it is
+ * that close to running out, as it would renew the login. Otherwise a login that needs renewing gets a patient run
+ * (lib.runClaude): never killed while it may be renewing, not while an earlier one runs, and not right after a wake
+ * or with no network (lib.renewalBlock).
+ */
 function claudeFor(account, args, opts = {}) {
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
-  const run = ({ child }) => new Promise((resolve, reject) => {
-    child(execFile(claudeCommand(), args, { env, cwd: opts.cwd, timeout: opts.timeout || 60000, windowsHide: true }, (err, stdout, stderr) => {
+  const run = async ({ child, hold }) => {
+    const state = lib.loginState(account.configDir);
+    if (opts.margin && lib.autoCheckBlock(state, Date.now(), opts.margin)) throw new Error(IDLE_NOT_CHECKED);
+    const patient = lib.autoCheckBlock(state, Date.now(), lib.BACKGROUND_MARGIN_MS) === 'expired';
+    const pidFile = lib.patientFile(dataDir(), account.configDir);
+    if (patient) {
+      if (lib.patientRunning(pidFile)) throw new Error('not started: a renewal of this login started earlier is still running. Try again in a few minutes');
+      const wait = lib.renewalBlock({ wokeAt: awake().wokeAt, online: await lib.probeOnline() });
+      if (wait) throw new Error(`not started: the login needs renewing and ${wait === 'waking' ? 'the PC woke less than 3 minutes ago' : "Claude's sign-in server did not answer"}. Try again in a few minutes`);
+    }
+    return start(child, hold, patient, pidFile);
+  };
+  const start = (child, hold, patient, pidFile) => new Promise((resolve, reject) => {
+    const proc = lib.runClaude(claudeCommand(), args, { env, cwd: opts.cwd, timeoutMs: opts.timeout || 60000, patient, pidFile: patient ? pidFile : '' }, (err, stdout, stderr) => {
       if (!opts.lenient) return err ? reject(new Error((stderr || err.message || '').trim().split('\n')[0] || err.message)) : resolve(stdout);
       try {
         return resolve(mcpStatus.lenient(err, stdout, stderr));
       } catch (x) {
         return reject(x);
       }
-    }));
+    });
+    child(proc);
+    if (patient) hold(proc.exited, 2 * lib.PATIENT_MS);
+    return undefined;
   });
   return oneCheck.exclusive(account.configDir, 'settings', run);
 }
@@ -324,8 +348,10 @@ async function shareConnectors({ silent = false } = {}) {
     for (const x of todo) {
       const target = findAccount(x.target);
       if (!target) continue;
+      // `claude mcp add-json` renews a login whose access token ran out: the automatic run waits until it is fresh.
+      if (silent && lib.autoCheckBlock(lib.loginState(target.configDir), Date.now(), lib.BACKGROUND_MARGIN_MS)) continue;
       try {
-        await claudeFor(target, connectors.addArgs(x.name, x.config));
+        await claudeFor(target, connectors.addArgs(x.name, x.config), silent ? { margin: lib.BACKGROUND_MARGIN_MS } : {});
         added.push(x);
         log.info(`connector "${x.name}" added to ${target.label} (from ${(findAccount(x.from) || { label: x.from }).label})`);
       } catch (e) {
@@ -496,6 +522,28 @@ function autoFillAlerts(info) {
 const triedAuto = () => sharedState().get('autoStartTried') || {};
 const noteTried = (k, ok) => changeShared('autoStartTried', (cur) => ({ ...(cur || {}), [k]: { at: Date.now(), ok } }));
 
+// Wake detection for renewals (lib.beat): the minute tick beats, and a gap of over 3 minutes means the PC slept. A
+// window opened right after a boot or a wake has no earlier beat of its own: see seedWake.
+let wake = null;
+let activatedAt = 0;
+const awake = () => (wake = lib.beat(wake || seedWake()));
+
+/**
+ * The first beat of this window: woken now when the background runner's heartbeat (agent.js, every 5 minutes while
+ * the PC is on) is older than lib.RUNNER_WAKE_GAP_MS but not days old (a runner turned off), or the PC started
+ * less than 3 minutes ago.
+ */
+function seedWake(now = Date.now()) {
+  let beatAt = 0;
+  try {
+    beatAt = Number(fs.readFileSync(path.join(dataDir(), 'agent-beat'), 'utf8')) || 0;
+  } catch {
+    // no runner: the time since boot alone
+  }
+  const slept = beatAt > 0 && now - beatAt > lib.RUNNER_WAKE_GAP_MS && now - beatAt < 24 * 60 * 60 * 1000;
+  return { beatAt: now, wokeAt: slept || os.uptime() * 1000 < lib.WAKE_SETTLE_MS ? now : 0 };
+}
+
 /**
  * Auto-start for every account (claudeAccounts.autoStartAll): each signed-in account always has its next
  * session window scheduled, so a new one starts as soon as the last one ends, or right away when none runs.
@@ -628,13 +676,31 @@ function sendAutoStart(item, late = false) {
   const env = { ...process.env };
   delete env[lib.ENV_KEY];
   if (account.configDir) env[lib.ENV_KEY] = account.configDir;
-  const send = ({ child }) => new Promise((resolve) => {
+  // A login whose access token ran out is renewed by this message. Not right after a wake or with no network: a
+  // renewal whose answer is lost uses up the single-use renewal key, and the next renewal is refused (signed out).
+  // This editor starting counts as a wake here: right after a boot or a wake the network may still be connecting.
+  const send = async (tools) => {
+    const wait = lib.autoCheckBlock(lib.loginState(account.configDir), Date.now(), lib.BACKGROUND_MARGIN_MS) === 'expired' ? lib.renewalBlock({ wokeAt: Math.max(awake().wokeAt, activatedAt), online: await lib.probeOnline() }) : '';
+    if (!wait) return message(tools);
+    log.info(`auto-start for ${account.label} waits 10 minutes: its login needs renewing and ${wait === 'waking' ? 'the PC woke (or this editor started) less than 3 minutes ago' : "Claude's sign-in server did not answer"}`);
+    changeShared('autoStartTried', (cur) => ({ ...(cur || {}), [item.key]: { at: Date.now(), ok: false, transient: true } })); // tried again in 10 minutes
+    return 0;
+  };
+  const message = ({ child, hold }) => new Promise((resolve) => {
     const busy = autostart.skipReason(planCache.get(item.key), signedIn(account), Date.now(), triedAuto()[item.key]); // again: this may have waited
     if (busy) {
       log.info(`auto-start skipped for ${account.label}: ${busy}`);
       return resolve(0);
     }
     const before = lib.loginState(account.configDir);
+    // A login that needs renewing is renewed by this message: Claude is then never killed (lib.runClaude, patient).
+    const patient = lib.autoCheckBlock(before, Date.now(), lib.BACKGROUND_MARGIN_MS) === 'expired';
+    const pidFile = lib.patientFile(dataDir(), account.configDir);
+    if (patient && lib.patientRunning(pidFile)) {
+      log.info(`auto-start for ${account.label} waits 10 minutes: a renewal of its login started earlier is still running`);
+      changeShared('autoStartTried', (cur) => ({ ...(cur || {}), [item.key]: { at: Date.now(), ok: false, transient: true } }));
+      return resolve(0);
+    }
     const startedAt = Date.now();
     try {
       // At once, and written directly: if this fails, nothing is sent, as another window could send a second one.
@@ -643,9 +709,15 @@ function sendAutoStart(item, late = false) {
       log.warn(`auto-start for ${account.label} not sent: the shared file is busy (${e.message})`);
       return resolve(0);
     }
-    return child(execFile(claudeCommand(), autostart.messageArgs(), { env, timeout: 90000, windowsHide: true }, (error, stdout) => {
+    const proc = lib.runClaude(claudeCommand(), autostart.messageArgs(), { env, timeoutMs: 90000, patient, pidFile: patient ? pidFile : '' }, (error, stdout) => {
       noteSignOut(account, before, startedAt, 'scheduled auto-start', true);
       const err = error || autostart.answerError(stdout);
+      if (err && err.patient) {
+        // Still running, most likely renewing the login: left to finish. Whether a window began shows on the next try.
+        log.warn(`auto-start for ${account.label}: ${err.message}; tried again in 10 minutes`);
+        changeShared('autoStartTried', (cur) => ({ ...(cur || {}), [item.key]: { at: Date.now(), ok: false, transient: true } }));
+        return resolve(0);
+      }
       if (err) {
         log.warn(`auto-start for ${account.label} failed: ${err.message}`);
         noteTried(item.key, false);
@@ -662,9 +734,12 @@ function sendAutoStart(item, late = false) {
       const answeredAt = Date.now(); // the window began before this (Claude starts it on a 10-minute mark)
       noteTried(item.key, true);
       changeShared('autoStartSends', (cur) => autostart.addSend(cur, item.key, answeredAt)); // for the "others" split: a send leaves no transcript
-      for (const d of autostart.CONFIRM_DELAYS_MS) setTimeout(() => checkUsage(account), d); // the new window appears after a short delay
-      resolve(answeredAt);
-    }));
+      for (const d of autostart.CONFIRM_DELAYS_MS) setTimeout(() => checkUsage(account, true), d); // the new window appears after a short delay
+      return resolve(answeredAt);
+    });
+    child(proc);
+    if (patient) hold(proc.exited, 2 * lib.PATIENT_MS); // the account's lock stays until Claude has really ended
+    return undefined;
   });
   return oneCheck.exclusive(account.configDir, 'auto-start', send, { maxWaitMs: autostart.GRACE_MS }).catch((e) => {
     log.warn(`auto-start for ${account.label} failed: ${e.message}`);
@@ -784,7 +859,7 @@ function currentState() {
   notifyWeeklyAlerts(weekly);
   autoFillAlerts(weekly);
   rollAutoStarts();
-  return { ...currentStateBase(weekly), rate: rating.shouldHint(ratingState()), refreshingAll: Boolean(refreshingAll), refreshedAllAt, autoStarts: autoList().map(({ key: k, start }) => ({ key: k, start })) };
+  return { ...currentStateBase(weekly), rate: rating.shouldHint(ratingState()), refreshRun: refreshRun && refreshRun.manual ? refreshRun.snapshot((k) => (findAccount(k) || {}).label || k) : null, refreshedAllAt, autoStarts: autoList().map(({ key: k, start }) => ({ key: k, start })) };
 }
 
 function currentStateBase(weekly) {
@@ -1447,34 +1522,61 @@ function watchRelayFiles() {
 const signedIn = (a) => Boolean((statusCache.get(key(a)) || {}).loggedIn);
 const selectedAccount = () => findAccount(selectedKey) || accounts().find(isActive) || accounts()[0];
 
+const notAsked = (why) => ({ ran: false, error: null, why }); // Claude was not started: a run counts it as not asked
+const inflight = new Map(); // account key -> the check going on (a second asker waits for its answer)
+
 /**
  * Asks Claude's usage server for the account's plan usage now. Only the refresh button (and one
  * confirmation after a reset) does this: the server is tightly rate limited, and live numbers arrive
  * through the relay after every reply anyway.
+ *
+ * No path, manual or automatic, starts Claude for a login that needs renewing (see lib.autoCheckBlock): starting
+ * Claude renews it with a single-use key, and a renewal that is cut off or refused empties the login. Only
+ * `opts.renew` (the explicit "Renew login" button) does, patiently (live.js PATIENT_MS).
+ * Returns { ran, error, why }: why is set when Claude was not started (expired, empty, busy, gone).
  */
-async function checkUsage(account, automatic) {
-  if (!account || !signedIn(account)) return;
+function checkUsage(account, automatic, opts = {}) {
+  if (!account) return Promise.resolve(notAsked('gone'));
+  const k = key(account);
+  if (inflight.has(k)) return inflight.get(k);
+  const p = checkUsageNow(account, automatic, opts).finally(() => inflight.delete(k));
+  inflight.set(k, p);
+  return p;
+}
+
+async function checkUsageNow(account, automatic, { renew = false } = {}) {
+  if (!signedIn(account)) return notAsked('gone');
   const k = key(account);
   const info = liveInfo.get(k) || { checking: false, checkedAt: 0, error: null };
-  if (info.checking) return;
   const before = lib.loginState(account.configDir);
-  if (automatic) {
-    // Never let a background check be what makes Claude renew an idle login (see lib.autoCheckBlock).
-    const idle = lib.autoCheckBlock(before);
-    if (idle === 'busy') return; // Claude is rewriting the login right now: try on the next turn
-    if (idle) {
-      if (info.idle !== idle) {
-        log.info(`usage check for ${account.label} skipped: ${idle === 'expired' ? `idle login, access token ran out at ${new Date(before.expiresAt).toISOString()}` : 'the login holds no tokens'}`);
-        liveInfo.set(k, { ...info, idle, error: null }); // an older failure says nothing now
-        if (idle === 'empty') load(account, new Set(['status'])).then(post, () => {}); // show it signed out
+  const margin = automatic ? lib.BACKGROUND_MARGIN_MS : lib.MANUAL_MARGIN_MS; // a check nobody asked for keeps further away
+  const idle = lib.autoCheckBlock(before, Date.now(), margin);
+  if (idle && !(renew && idle === 'expired')) {
+    if (idle === 'busy') {
+      // Claude is rewriting the login right now. A background check tries again on the next turn; a click says so.
+      if (!automatic) {
+        liveInfo.set(k, { ...info, idle, error: null });
         post();
       }
-      return;
+      return notAsked(idle);
     }
+    if (info.idle !== idle) {
+      log.info(`usage check for ${account.label} skipped: ${idle === 'expired' ? `idle login, access token ${before.expiresAt <= Date.now() ? 'ran' : 'runs'} out at ${new Date(before.expiresAt).toISOString()}` : 'the login holds no tokens'}`);
+      // ended: the login reached its fixed end, so renewing cannot help: it needs a sign-in.
+      liveInfo.set(k, { ...info, idle, error: null, renewWait: '', ended: lib.loginEnded(before) });
+      if (idle === 'empty') load(account, new Set(['status'])).then(post, () => {}); // show it signed out
+      post();
+    } else if (!automatic) {
+      post(); // the button that was clicked stops spinning
+    }
+    return notAsked(idle);
   }
   const startedAt = Date.now();
+  const shown = (p) => ({ session: p && p.session ? p.session.percent : null, weekly: p && p.weekly ? p.weekly.percent : null });
+  const was = shown(planCache.get(k));
+  let error = null;
   let ranHere = false; // false when another window's fresh answer was used
-  liveInfo.set(k, { ...info, checking: true, idle: '' });
+  liveInfo.set(k, { ...info, checking: true, idle: '', renewWait: '' });
   post();
   try {
     const livePlan = await oneCheck.once({
@@ -1483,23 +1585,66 @@ async function checkUsage(account, automatic) {
       kind: 'usage',
       maxAgeMs: USAGE_SHARE_MS,
       errorAgeMs: automatic ? AUTO_RETRY_MS : USAGE_SHARE_MS,
-      keepError: (m) => !/^could not start Claude/.test(m),
+      keepError: (m) => !/^could not start Claude|^not checked:/.test(m),
       job: async (tools) => {
+        // Waiting for the account's lock may have taken a while: the token may be about to run out by now.
+        const late = lib.autoCheckBlock(lib.loginState(account.configDir), Date.now(), margin);
+        if (late && !(renew && late === 'expired')) throw new Error(`not checked: the login became ${late === 'expired' ? 'idle' : late} while this check waited`);
         ranHere = true;
-        const plan = live.planFromLive(await live.fetchUsageOnce(account.configDir, claudeCommand(), tools));
+        const plan = live.planFromLive(await live.fetchUsageOnce(account.configDir, claudeCommand(), { ...tools, patient: renew }));
         if (!plan) throw new Error('Claude has no usage numbers right now');
         return plan;
       },
     });
     const saved = await lib.readPlanUsage(account.configDir);
     offerPlan(k, live.acceptLive(planCache.get(k), live.mergePlans(livePlan, saved, planCache.get(k), livePlan.fetchedAt), livePlan.fetchedAt));
-    liveInfo.set(k, { checking: false, checkedAt: Date.now(), error: null });
+    // What the answer changed, so the panel can say "up to date" or flash the meter that moved.
+    const now = shown(planCache.get(k));
+    liveInfo.set(k, { checking: false, checkedAt: Date.now(), error: null, result: { at: Date.now(), changed: ['session', 'weekly'].filter((m) => was[m] !== now[m]), manual: !automatic } });
   } catch (e) {
+    if (/^not checked:/.test(e.message)) {
+      const late = lib.autoCheckBlock(lib.loginState(account.configDir), Date.now(), margin);
+      log.info(`usage check for ${account.label} skipped: ${e.message.replace(/^not checked: /, '')}`);
+      liveInfo.set(k, { ...info, checking: false, idle: late, error: null, renewWait: '' });
+      post();
+      return notAsked(late || 'expired');
+    }
     log.warn(`usage check for ${account.label} failed: ${e.message}`);
-    liveInfo.set(k, { checking: false, checkedAt: Date.now(), error: e.message });
+    error = e.message;
+    liveInfo.set(k, { checking: false, checkedAt: Date.now(), error });
   }
-  noteSignOut(account, before, startedAt, `${automatic ? 'automatic' : 'manual'} usage check`, ranHere);
+  noteSignOut(account, before, startedAt, `${automatic ? 'automatic' : renew ? 'explicit renewal' : 'manual'} usage check`, ranHere);
   post();
+  return { ran: true, error };
+}
+
+/**
+ * The "Renew login" button: one deliberate check of an idle login, which makes Claude renew it. Not right after
+ * a wake or with no network (a renewal whose answer is lost uses up the renewal key and signs the account out).
+ */
+const renewAfter = new Set(); // accounts whose Renew login was pressed while a check ran
+
+async function renewLogin(account) {
+  if (!account) return;
+  const k = key(account);
+  if (inflight.has(k)) {
+    // A check is running (most likely an automatic one): the renewal follows it instead of being dropped.
+    if (!renewAfter.has(k)) {
+      renewAfter.add(k);
+      inflight.get(k).catch(() => {}).then(() => {
+        renewAfter.delete(k);
+        if (!disposed) renewLogin(account).catch((e) => log.warn(`renew login for ${account.label}: ${e.message}`));
+      });
+    }
+    return;
+  }
+  const wait = lib.renewalBlock({ wokeAt: awake().wokeAt, online: await lib.probeOnline() });
+  if (wait) {
+    liveInfo.set(k, { ...(liveInfo.get(k) || {}), checking: false, idle: 'expired', renewWait: wait });
+    post();
+    return;
+  }
+  await checkUsage(account, false, { renew: true });
 }
 
 /**
@@ -1512,8 +1657,40 @@ function noteSignOut(account, before, startedAt, what, ranHere) {
   if (!before || before.unreadable || !before.hasTokens || !after || after.unreadable || after.hasTokens) return;
   const ran = before.expiresAt ? `access token ${before.expiresAt <= startedAt ? 'had run out' : 'was due to run out'} at ${new Date(before.expiresAt).toISOString()}` : 'no expiry recorded';
   const who = ranHere ? "this window's Claude (pid " + process.pid + " extension host) most likely had its renewal refused, and Claude empties the login then" : 'this window did not start Claude for it (another window or chat did, or the user signed out)';
-  log.warn(`${account.label} lost its login during a ${what} started ${new Date(startedAt).toISOString()}: ${ran}; ${who}.`);
+  // Claude marks a login that reached its fixed end; any other refusal means the renewal key was no longer valid.
+  const cause = after.ended === 'time_limit'
+    ? 'the login reached its end date, fixed when it was signed in (no renewal can move it), so it must be signed in again'
+    : `the server refused the renewal key${before.endsAt ? ` (the login would have ended ${new Date(before.endsAt).toISOString()})` : ''}: it was used up by a renewal whose answer was lost, or the login was revoked (signed out of all devices, password changed)`;
+  log.warn(`${account.label} lost its login during a ${what} started ${new Date(startedAt).toISOString()}: ${ran}; ${who}; ${cause}.`);
   load(account, new Set(['status'])).then(post, () => {});
+}
+
+/**
+ * A login ends for good at a date fixed when it was signed in (Claude's refreshTokenExpiresAt): past it nothing
+ * can renew it. Warns once a day per account (one window of one editor, see autostart.claim) from 5 days before,
+ * so a friend's account can be signed in again at a time that suits its owner instead of failing unannounced.
+ * Once that date has passed it says, once, that the login has ended.
+ */
+function warnEndingLogins() {
+  const day = new Date();
+  day.setHours(0, 0, 0, 0);
+  for (const a of accounts()) {
+    const state = lib.loginState(a.configDir);
+    if (state && state.hasTokens && state.endsAt && lib.loginEnded(state)) {
+      if (!autostart.claim(locksDir(), { key: `login-ended-${key(a)}`, start: state.endsAt })) continue;
+      log.warn(`${a.label}: the login ended on ${new Date(state.endsAt).toISOString()} (fixed at sign-in): only a sign-in helps`);
+      vscode.window.showWarningMessage(`The login of ${a.label} has ended, as a Claude login lasts a fixed time from sign-in. Sign it in again when its owner can send the code.`, 'Sign In').then((c) => c && signIn(a), () => {});
+      continue;
+    }
+    const days = lib.loginEndsSoon(state);
+    if (days === null || !autostart.claim(locksDir(), { key: `login-end-${key(a)}`, start: day.getTime() })) continue;
+    const when = new Date(state.endsAt).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
+    const left = days === 1 ? 'within a day' : `in ${days} days`;
+    log.warn(`${a.label}: the login ends for good on ${new Date(state.endsAt).toISOString()} (fixed at sign-in, no renewal moves it)`);
+    vscode.window
+      .showWarningMessage(`${a.label} will be signed out ${left} (${when}). A Claude login lasts a fixed time from sign-in: sign it in again before then, when its owner can send the code.`, 'Sign In')
+      .then((c) => c && signIn(a), () => {});
+  }
 }
 
 const USAGE_SHARE_MS = 10 * 1000; // an answer another window got this recently is used as it is
@@ -1543,44 +1720,103 @@ function autoRefresh(account, soon) {
 /** Every signed-in account, the shown one first. */
 const refreshable = () => [...new Map([selectedAccount(), ...accounts()].filter((a) => a && signedIn(a)).map((a) => [key(a), a])).values()];
 
-let refreshingAll = null; // the run going on now
+let refreshRun = null; // refresh.Run going on now, or a manual one that just ended (its marks and summary show a few seconds)
+let noAutoRunBefore = 0; // no automatic run over every account before this time (after a Stop)
 let refreshedAllAt = 0; // when this window last finished asking for every account (what the header shows)
-/** Asks for each account, `workers` at a time. Returns false when stopped early (going() said no). */
-async function askAll(queue, workers, going = () => true, automatic = false) {
-  let whole = true;
-  const work = async () => {
-    for (let a = queue.shift(); a; a = queue.shift()) {
-      if (disposed || !going()) {
-        whole = false;
-        return;
-      }
-      await checkUsage(a, automatic);
+const running = () => Boolean(refreshRun && !refreshRun.finishedAt);
+
+/** The accounts to ask, in the order to ask them: refresh.order with what this window knows. */
+function planRun(list, freshMs) {
+  const used = accounts().find(isActive);
+  return refresh.order(list.map((a) => ({ key: key(a) })), {
+    selected: selectedAccount() ? key(selectedAccount()) : '',
+    active: used ? key(used) : '',
+    info: (k) => ({ ...(liveInfo.get(k) || {}), fetchedAt: (planCache.get(k) || {}).fetchedAt || 0 }),
+    freshMs,
+  });
+}
+
+/** One worker: asks the next account of the run until none is left. Reads run.manual each time, so a takeover applies at once. */
+async function work(run) {
+  for (;;) {
+    if (disposed || (!run.manual && !mayAutoRefresh())) {
+      run.cutShort = true;
+      return;
     }
-  };
-  try {
-    await Promise.all(Array.from({ length: workers }, work));
-    if (whole) refreshedAllAt = Date.now();
-    return whole;
-  } finally {
-    refreshingAll = null;
-    if (!disposed) post();
+    const k = run.next();
+    if (!k) return;
+    const a = findAccount(k);
+    post();
+    const r = a ? await checkUsage(a, !run.manual).catch((e) => ({ ran: true, error: e.message })) : notAsked('gone');
+    if (r.ran) run.settle(k, r.error);
+    else run.skip(k, r.why); // an idle login or one being rewritten: Claude was not started, so it is not "refreshed"
+    post();
   }
 }
 
-/** Refresh Everything: the usage of every signed-in account, two at a time (each check starts Claude once). */
-async function refreshAllUsage() {
-  if (refreshingAll && !refreshingAll.auto) return;
-  while (refreshingAll) await refreshingAll.done; // an automatic run may have skipped some accounts
-  const queue = refreshable();
-  const total = queue.length;
-  if (!total) return;
-  vscode.window.setStatusBarMessage(`$(sync~spin) Refreshing the usage of ${total} account${total === 1 ? '' : 's'}...`, 8000);
-  refreshingAll = { auto: false };
-  refreshingAll.done = askAll(queue, 2);
+function startWorkers(run, n) {
+  for (let i = 0; i < n; i += 1) {
+    run.active += 1;
+    work(run).catch((e) => log.warn(`refresh: ${e.message}`)).finally(() => {
+      run.active -= 1;
+      if (!run.active) endRun(run);
+    });
+  }
+}
+
+function endRun(run) {
+  run.finishedAt = Date.now();
+  if (disposed) return;
+  if (!run.manual) {
+    if (!run.cutShort) refreshedAllAt = run.finishedAt;
+    if (refreshRun === run) refreshRun = null; // an automatic run leaves no marks
+    post();
+    return;
+  }
+  if (!run.stopped && !run.partial) refreshedAllAt = run.finishedAt; // only a whole run says "every account"
+  const text = run.summary((k) => (findAccount(k) || {}).label || k);
+  vscode.window.setStatusBarMessage(`${run.failed.size || run.notAsked.size || run.stopped ? '$(warning)' : '$(check)'} ${text}.`, 8000);
+  const timer = setTimeout(() => {
+    if (refreshRun === run && !disposed) {
+      refreshRun = null;
+      post();
+    }
+  }, refresh.SHOW_MS + 300);
+  timer.unref();
   post();
-  await refreshingAll.done;
-  const failed = accounts().filter((a) => signedIn(a) && (liveInfo.get(key(a)) || {}).error);
-  vscode.window.setStatusBarMessage(failed.length ? `$(warning) Refreshed, except ${failed.map((a) => a.label).join(', ')} (Claude gave no numbers).` : `$(check) Usage of ${total} account${total === 1 ? '' : 's'} refreshed.`, 8000);
+}
+
+/**
+ * Refresh Everything: the usage of every signed-in account (or just `keys`), two at a time (each check starts
+ * Claude once). Shown account and the one in use first, then the oldest numbers; accounts checked in the last
+ * 15 s are not asked again. A click while an automatic run is going takes it over at once.
+ */
+function refreshAllUsage(keys) {
+  if (running() && refreshRun.manual) return; // going; the header button now stops it
+  const list = refreshable().filter((a) => !keys || keys.includes(key(a)));
+  if (!list.length) return;
+  const partial = Boolean(keys);
+  if (running()) {
+    // What the automatic run did stays its own; the manual run asks the rest (and counts the check in flight).
+    const mine = new Set([...refreshRun.settledKeys(), ...refreshRun.current]);
+    const { items, skipped } = planRun(list.filter((a) => !mine.has(key(a))), partial ? 0 : refresh.FRESH_MS);
+    refreshRun.takeOver({ items, skipped, partial });
+    startWorkers(refreshRun, Math.max(0, 2 - refreshRun.active)); // the automatic run has one worker going
+  } else {
+    const { items, skipped } = planRun(list, partial ? 0 : refresh.FRESH_MS);
+    refreshRun = new refresh.Run({ manual: true, items, skipped, partial });
+    startWorkers(refreshRun, 2);
+  }
+  vscode.window.setStatusBarMessage(`$(sync~spin) Refreshing the usage of ${refreshRun.total} account${refreshRun.total === 1 ? '' : 's'}...`, 8000);
+  post();
+}
+
+/** Stops the rest of a manual run; checks already asked finish. */
+function stopRefreshing() {
+  if (!running() || !refreshRun.manual) return;
+  refreshRun.stop();
+  noAutoRunBefore = Date.now() + ALL_REFRESH_MS; // a stop is not undone by the next automatic run
+  post();
 }
 
 const ALL_REFRESH_MS = 5 * 60 * 1000; // every account by itself; each check starts Claude, and its server is rate limited
@@ -1589,7 +1825,7 @@ const mayAutoRefresh = () => Boolean(cfg().get('autoRefresh', true) && view && v
 
 /** Keeps every account fresh without a click, one at a time, on the same conditions as the shown account. */
 function autoRefreshAll() {
-  if (refreshingAll || !mayAutoRefresh()) return;
+  if (refreshRun || Date.now() < noAutoRunBefore || !mayAutoRefresh()) return; // refreshRun: going, or a manual run still on show
   if (Date.now() - refreshedAllAt < Math.max(ALL_REFRESH_MS, refreshMs())) return;
   if (!accounts().every((a) => statusCache.has(key(a)))) return; // right after a start: not known yet who is signed in
   const queue = refreshable();
@@ -1598,8 +1834,8 @@ function autoRefreshAll() {
     const info = liveInfo.get(key(a)) || {};
     return Date.now() - (info.checkedAt || 0) >= (info.error ? AUTO_RETRY_MS : ALL_SKIP_MS);
   });
-  refreshingAll = { auto: true };
-  refreshingAll.done = askAll(due, 1, mayAutoRefresh, true).catch((e) => log.warn(`automatic refresh: ${e.message}`));
+  refreshRun = new refresh.Run({ manual: false, items: planRun(due, 0).items });
+  startWorkers(refreshRun, 1); // with nobody due the worker ends at once and the run is over
   post();
 }
 
@@ -1679,7 +1915,11 @@ async function onMessage(msg) {
       autoRefresh(account || selectedAccount(), true);
       return ctx.globalState.update('selected', selectedKey);
     case 'refreshAll':
-      return refreshAllUsage();
+      return refreshAllUsage(Array.isArray(msg.keys) ? msg.keys.map(String) : undefined);
+    case 'stopRefresh':
+      return stopRefreshing();
+    case 'renewLogin':
+      return renewLogin(account);
     case 'refreshUsage':
       return checkUsage(account);
     case 'activity':
@@ -1747,9 +1987,26 @@ const pending = new Map(); // job key -> { timer, parts }
 const watchers = new Map(); // watch key -> FSWatcher
 const historyRuns = new Map(); // history key -> { again }
 
+/**
+ * The sign-in status from Claude's files, without starting Claude: for a login that needs renewing, an emptied one
+ * or one being rewritten. Keeps the plan an earlier `claude auth status` found (the files do not record it).
+ */
+function signInFromFiles(account, block) {
+  const files = lib.statusFromFiles(account.configDir);
+  const cached = statusCache.get(key(account));
+  const none = { email: '', orgName: '', plan: '' };
+  if (block === 'empty') return { ...(files || cached || none), loggedIn: false, fromFiles: true };
+  return { ...none, ...(cached && cached.loggedIn ? cached : {}), ...(files || {}), plan: (files && files.plan) || (cached && cached.plan) || '', loggedIn: true, error: undefined, fromFiles: true };
+}
+
 /** The sign-in status, asked once for all windows (see once.js), and again when the login file changes. */
 async function readSignIn(account) {
   const dir = account.configDir;
+  // `claude auth status` renews a login whose access token has run out or runs out within 5 minutes (10 are kept here,
+  // see lib.BACKGROUND_MARGIN_MS), and a refused renewal empties it. This check runs by itself (every 5 minutes, when a window opens, when the login file
+  // changes), so it must never be what renews a login: those are read from the files (see lib.autoCheckBlock).
+  const block = lib.autoCheckBlock(lib.loginState(dir), Date.now(), lib.BACKGROUND_MARGIN_MS);
+  if (block) return signInFromFiles(account, block);
   try {
     return await oneCheck.once({
       dir: dataDir(),
@@ -1758,7 +2015,12 @@ async function readSignIn(account) {
       maxAgeMs: STATUS_MS - 30 * 1000,
       stamp: () => oneCheck.loginChangedAt(dir),
       keep: (s) => !s.error && !s.fromFiles, // a failure in this editor says nothing about the others
-      job: ({ child }) => lib.readStatus(dir, claudeCommand(), undefined, child),
+      job: async ({ child }) => {
+        const late = lib.autoCheckBlock(lib.loginState(dir), Date.now(), lib.BACKGROUND_MARGIN_MS); // waiting for the account's lock may have taken a while
+        if (late) return signInFromFiles(account, late);
+        const s = await lib.readStatus(dir, claudeCommand(), undefined, child); // looks once more right before Claude starts
+        return s.blocked ? signInFromFiles(account, s.blocked) : s;
+      },
     });
   } catch (e) {
     log.warn(`sign-in check for ${account.label}: ${e.message}`);
@@ -2565,6 +2827,8 @@ function activate(context) {
   log = vscode.window.createOutputChannel('Claude Accounts', { log: true });
   context.subscriptions.push(log);
   disposed = false;
+  activatedAt = Date.now();
+  wake = null;
   log.info(`activated v${context.extension ? context.extension.packageJSON.version : '?'}`);
   // This window's account, first of all, so the Claude extension starts its chats here on it.
   const envBefore = lib.normalizeDir(process.env[lib.ENV_KEY]);
@@ -2625,6 +2889,8 @@ function activate(context) {
   });
 
   const tick = setInterval(() => {
+    awake();
+    warnEndingLogins();
     linkAllAccounts();
     watchAll();
     accounts().forEach((a) => schedule(a, 'plan'));
@@ -2650,7 +2916,12 @@ function activate(context) {
     accounts: () => accounts().filter((a) => a.configDir && !signedOut(a)).map((a) => ({ key: a.configDir, label: a.label, dir: a.configDir })),
     // cwd is the home folder so a project's .mcp.json servers are not mixed in; a failed server still prints the list
     // (a killed or timed-out run is an error)
-    run: (a) => claudeFor({ configDir: a.dir }, ['mcp', 'list'], { timeout: 90000, cwd: os.homedir(), lenient: true }),
+    // `claude mcp list` renews a login whose access token ran out; one button checks every account, so such a login
+    // is left out (listed under "Could not check") rather than renewed in bulk.
+    run: (a) =>
+      lib.autoCheckBlock(lib.loginState(a.dir), Date.now(), lib.BACKGROUND_MARGIN_MS)
+        ? Promise.reject(new Error(IDLE_NOT_CHECKED))
+        : claudeFor({ configDir: a.dir }, ['mcp', 'list'], { timeout: 90000, cwd: os.homedir(), lenient: true, margin: lib.BACKGROUND_MARGIN_MS }),
     store: {
       read: () => {
         try {

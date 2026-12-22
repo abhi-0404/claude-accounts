@@ -62,6 +62,7 @@ class ChatTab {
     this.title = session ? session.title : 'New chat';
     this.proc = null;
     this.procAccount = null;
+    this.ending = null; // a promise while an ended process still runs (see kill)
     this.busy = false;
     this.models = host.ctx.globalState.get('chatModels', []);
     this.model = host.ctx.globalState.get(MODEL_KEY, 'default');
@@ -289,6 +290,8 @@ class ChatTab {
       host.log.info(`chat: moving "${this.title}" to ${a.label}`);
       this.kill();
     }
+    // A process still ending (see kill) has this chat's session open: a second one must not resume it meanwhile.
+    if (this.ending) throw new Error('Claude is still ending the last run of this chat (it may be renewing the login). Send again in a few seconds.');
     const env = { ...process.env };
     delete env[lib.ENV_KEY];
     delete env.CLAUDECODE;
@@ -303,6 +306,7 @@ class ChatTab {
     const reader = new stream.LineReader();
     const mapper = new stream.EventMapper();
     proc.stdout.on('data', (d) => {
+      if (this.proc !== proc) return; // being ended (see kill): it has nothing more to say here
       for (const msg of reader.push(d)) for (const ev of mapper.map(msg)) this.onEvent(ev);
     });
     proc.stderr.on('data', (d) => {
@@ -412,9 +416,14 @@ class ChatTab {
     this.stopTimer = setTimeout(() => {
       if (!this.busy) return;
       host.log.warn('chat: Claude did not stop in time; ending it');
-      this.kill();
-      this.setBusy(false);
-      this.post({ type: 'event', ev: { t: 'note', text: 'Stopped' } });
+      const stopped = () => {
+        if (this.disposed) return;
+        this.setBusy(false);
+        this.post({ type: 'event', ev: { t: 'note', text: 'Stopped' } });
+      };
+      const ending = this.kill();
+      if (ending) ending.then(stopped); // busy until it has ended: it may be renewing the login
+      else stopped();
     }, STOP_GRACE_MS);
   }
 
@@ -430,16 +439,32 @@ class ChatTab {
     this.post({ type: 'answered', requestId, decision });
   }
 
+  /**
+   * Ends the Claude process. Near a renewal (its token runs out within 5 minutes) it may be renewing the login, and
+   * stopped halfway the account is signed out: then its input is closed and it gets a moment to end by itself
+   * (lib.endGently), and this returns a promise that ends with it. Otherwise it is stopped at once and this returns null.
+   */
   kill() {
     const proc = this.proc;
     this.proc = null;
-    if (!proc) return;
+    if (!proc) return null;
+    const running = proc.exitCode == null && proc.signalCode == null;
+    if (running && lib.autoCheckBlock(lib.loginState(this.procAccount && this.procAccount.configDir), Date.now(), lib.RENEW_MARGIN_MS) === 'expired') {
+      const ended = new Promise((resolve) => proc.once('exit', () => resolve()));
+      this.ending = ended;
+      ended.then(() => {
+        if (this.ending === ended) this.ending = null;
+      });
+      lib.endGently(proc);
+      return ended;
+    }
     try {
       proc.stdin.end();
     } catch {
       // already closed
     }
     proc.kill();
+    return null;
   }
 
   dispose() {

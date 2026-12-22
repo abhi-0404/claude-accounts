@@ -112,9 +112,9 @@ test('two tasks on one profile run one after the other, and the second is told i
     assert.match(r2.content[0].text, /waited [1-9]/);
   }, { FAKE_MS: '600' }));
 
-test('a cancelled run is stopped and the lock is freed (the time limit uses the same path)', () =>
+test('a cancelled run answers at once, is stopped after a short grace, and then the lock is freed (the time limit uses the same path)', () =>
   withFake('slow', async () => {
-    const o = opts();
+    const o = opts({ stopGraceMs: 400 });
     const ac = new AbortController();
     const t0 = Date.now();
     const p = b.callBrowserTask(o, { task: 't' }, { signal: ac.signal });
@@ -122,8 +122,46 @@ test('a cancelled run is stopped and the lock is freed (the time limit uses the 
     const c = await p;
     assert.match(c.content[0].text, /status: cancelled/);
     assert.ok(Date.now() - t0 < 5000, 'did not wait for the 10 s run');
+    for (const end = Date.now() + 5000; Date.now() < end && !/personal \(Abhishek\): free/.test(b.statusText(o));) await new Promise((r) => setTimeout(r, 50));
     assert.match(b.statusText(o), /personal \(Abhishek\): free; 0 waiting/);
   }, { FAKE_MS: '10000' }));
+
+test('a cancelled run that is about to finish is not killed: it may be renewing the login', () =>
+  withFake('slow', async () => {
+    const log = path.join(tmp(), 'log');
+    process.env.FAKE_LOG = log;
+    const o = opts({ stopGraceMs: 5000 });
+    const ac = new AbortController();
+    const p = b.callBrowserTask(o, { task: 'finishing' }, { signal: ac.signal });
+    setTimeout(() => ac.abort(), 200);
+    assert.match((await p).content[0].text, /status: cancelled/);
+    assert.match(b.statusText(o), /personal \(Abhishek\): busy/, 'the profile stays taken while the run ends');
+    for (const end = Date.now() + 5000; Date.now() < end && !/personal \(Abhishek\): free/.test(b.statusText(o));) await new Promise((r) => setTimeout(r, 50));
+    assert.match(fs.readFileSync(log, 'utf8'), /finishing/, 'the run ended by itself within the grace');
+    assert.match(b.statusText(o), /personal \(Abhishek\): free/);
+  }, { FAKE_MS: '900' }));
+
+test('a run that would renew the login waits after a wake or offline; a signed-out login is not started', async (t) => {
+  const root = tmp();
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const dir = path.join(root, 'abhishek');
+  fs.mkdirSync(dir);
+  const cred = (o) => fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: o }));
+  const profile = { name: 'personal', dir, label: 'Abhishek' };
+  cred({ accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() - 3600e3 });
+  assert.match(await b.loginGate({ renewalBlock: async () => 'waking' }, profile), /Abhishek login needs renewing, and the PC woke/);
+  assert.match(await b.loginGate({ renewalBlock: async () => 'offline' }, profile), /sign-in server does not answer/);
+  assert.equal(await b.loginGate({ renewalBlock: async () => '' }, profile), '', 'settled and online: it may renew');
+  cred({ accessToken: '', refreshToken: '', expiresAt: 0 });
+  assert.match(await b.loginGate({}, profile), /signed out/);
+  cred({ accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 3600e3 });
+  assert.equal(await b.loginGate({ renewalBlock: async () => assert.fail('a fresh login needs no check') }, profile), '');
+  const o = opts({ profiles: { personal: profile }, renewalBlock: async () => 'waking' });
+  cred({ accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() - 3600e3 });
+  const r = await withFake('ok', () => b.callBrowserTask(o, { task: 't' }));
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /status: blocked[\s\S]*needs renewing/);
+});
 
 test('the MCP server answers initialize, lists both tools and runs a call', () =>
   withFake('ok', async () => {
