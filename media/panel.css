@@ -454,6 +454,7 @@ button.badge:hover { background: color-mix(in srgb, var(--ok) 28%, transparent);
   color: var(--fg); background: var(--softer);
 }
 .meter-top .left-pill + .pct { margin-left: 0; }
+.meter-top .left-pill:empty { display: none; }
 
 /* ---------- Chart: weekly line on top, points you can hover, zoom ---------- */
 .chart { overflow-x: auto; overflow-y: hidden; }

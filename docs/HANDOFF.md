@@ -1,5 +1,12 @@
 # Handoff
 
+## 2026-12-22: 0.26.0, time left on the Session meter
+
+- media/panel.js: meter() shows the left-pill for session too. leftText(iso, fine) gives "3h 20m left" / "10 min left" for the session (data-fine="1" so tick() keeps the fine form); the week is unchanged.
+- media/panel.css: an empty pill (after the reset) is hidden.
+- Test: test/attribution.test.js "time left: the session pill ...".
+- Installed in VS Code and Kiro. Merged to main via PR.
+
 ## 2026-12-22: 0.25.0, a better refresh
 
 - New `refresh.js` (pure): `friendlyReason(message)` ({code, text, short, raw}: signin, nonumbers, timeout, start, rate, unknown), `order(accounts, {selected, active, info, now})` (shown account, then the one in use, then oldest `max(fetchedAt, last good checkedAt)`; accounts checked OK in the last 15 s go to `skipped` and count as done), `summaryText`, `progressText`, and `Run` (queue, current, ok, failed, skipped, `takeOver`, `stop`, `snapshot`). Tests: `test/refresh.test.js` (logic, panel rendering through the real `media/panel.js` source, css), plus an extension-level test in `test/window-account.test.js` ("a manual refresh of every account...").

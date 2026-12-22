@@ -1141,14 +1141,21 @@
     return `${minsUntil(iso) || 1}m`;
   }
 
-  /** "5 days left", "1 day left", "6h left", "42 min left". */
-  function leftText(iso) {
+  /**
+   * "5 days left", "1 day left", "6h left", "42 min left". fine (the 5-hour session): hours and
+   * minutes, "3h 20m left", "2h left", "10 min left".
+   */
+  function leftText(iso, fine) {
     const ms = new Date(iso).getTime() - Date.now();
     if (!Number.isFinite(ms) || ms <= 0) return '';
     const days = Math.floor(ms / 864e5);
     if (days >= 1) return `${days} day${days === 1 ? '' : 's'} left`;
     const hours = Math.floor(ms / 36e5);
-    return hours >= 1 ? `${hours}h left` : `${minsUntil(iso) || 1} min left`;
+    if (hours < 1) return `${minsUntil(iso) || 1} min left`;
+    if (!fine) return `${hours}h left`;
+    const mins = Math.ceil((ms - hours * 36e5) / 6e4);
+    if (mins >= 60) return `${hours + 1}h left`;
+    return mins ? `${hours}h ${mins}m left` : `${hours}h left`;
   }
 
   /**
@@ -1177,13 +1184,15 @@
     const level = p >= 100 ? 'full' : p >= 80 || limit.severity === 'warning' ? 'warn' : '';
     const when = limit.resetsAt ? `resets ${resetShort(limit.resetsAt)}` : limit.resetAt ? 'just reset' : '';
     const sv = splitView(p, split);
+    const fine = kind === 'session';
+    const left = (kind === 'weekly' || fine) && limit.resetsAt ? leftText(limit.resetsAt, fine) : '';
     const tip = [
       limit.resetsAt ? resetText(limit.resetsAt) : limit.resetAt ? `Reset at ${new Date(limit.resetAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}, starting fresh. Your next message confirms it.` : '',
       extraTip || '',
       sv ? sv.tip : '',
     ].filter(Boolean).join('\n');
     return `<div class="meter ${level}${flash ? ' flash' : ''}" title="${esc(tip)}">
-      <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${kind === 'weekly' && limit.resetsAt && leftText(limit.resetsAt) ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}">${leftText(limit.resetsAt)}</span>` : ''}${sv ? `<span class="split-tag" aria-hidden="true"><i></i>${sv.others}% others</span>` : ''}<span class="pct">${p}%</span></div>
+      <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${left ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}"${fine ? ' data-fine="1"' : ''}>${left}</span>` : ''}${sv ? `<span class="split-tag" aria-hidden="true"><i></i>${sv.others}% others</span>` : ''}<span class="pct">${p}%</span></div>
       <div class="bar${sv ? ' split' : ''}" role="progressbar" aria-label="${label}${sv ? `: ${sv.aria}` : ''}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100">${sv ? `<i style="width:${sv.mineW}%"></i><i class="others" style="width:${sv.othersW}%"></i>` : `<i style="width:${clamp(p)}%"></i>`}</div>
     </div>`;
   }
@@ -1620,7 +1629,7 @@ Output: ${num(r.output)} tokens`;
     document.querySelectorAll('[data-ago]').forEach((el) => (el.textContent = `Updated ${agoLong(Number(el.dataset.ago))}`));
     document.querySelectorAll('[data-reset]').forEach((el) => (el.textContent = resetText(el.dataset.reset)));
     document.querySelectorAll('[data-reset-short]').forEach((el) => (el.textContent = `resets ${resetShort(el.dataset.resetShort)}`));
-    document.querySelectorAll('[data-left]').forEach((el) => (el.textContent = leftText(el.dataset.left)));
+    document.querySelectorAll('[data-left]').forEach((el) => (el.textContent = leftText(el.dataset.left, el.dataset.fine === '1')));
     document.querySelectorAll('[data-until]').forEach((el) => (el.textContent = untilShort(el.dataset.until)));
     document.querySelectorAll('[data-ago-short]').forEach((el) => (el.textContent = el.dataset.hold && Date.now() < Number(el.dataset.holdUntil) ? el.dataset.hold : ago(Number(el.dataset.agoShort))));
     document.querySelectorAll('.rs.done').forEach((el) => el.classList.toggle('gone', Date.now() - Number(el.dataset.doneAt) >= DONE_SHOW_MS));
