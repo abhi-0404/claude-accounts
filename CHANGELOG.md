@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.25.0
+
+- Refresh all shows its progress. While it runs, the header shows a spinner and "3/10", and each account row has a small mark: a dim dot while it waits, a spinning icon while it is asked, a check mark (fades after 3 seconds) when done, a warning icon when it failed (hover for the reason). Automatic refreshes stay quiet, except the spinning icon on the account being asked.
+- A click while an automatic refresh is running takes it over at once (two accounts at a time, every account not yet done). The shown account and the one in use go first, then the oldest numbers; an account checked in the last 15 seconds is not asked again. Click the spinning button to stop: checks already asked finish, the rest is dropped (hover says "Stop refreshing").
+- After a manual run a short line under the Accounts header says "All 10 accounts refreshed" or "9 of 10 refreshed. Riya failed: Claude gave no numbers", with **Retry failed** (asks only the failed ones). It hides after 8 seconds; the status bar message stays.
+- Refreshing one account keeps the old numbers visible and softly pulses the meters until the answer comes (only dimmed when motion is reduced). If nothing changed the age shows "up to date" for a moment; a meter whose number changed flashes once.
+- A failed refresh says why in plain words (not signed in or login expired, Claude gave no usage numbers, timed out, could not start Claude, rate limited, otherwise unknown error) with Claude's own message on hover, and a **Retry** button.
+- **Fewer sign-outs.** Why accounts got signed out: Claude renews a login whose access token has under 5 minutes left every time it starts, and each renewal spends a single-use key. If the renewal is cut off (a check stopped by a timeout, the PC going to sleep, the network dropping) the key is gone, the next renewal is refused and Claude empties the login. What changed: no refresh (the refresh button, Refresh all, Retry failed, or the sign-in check that runs by itself) starts Claude for a login that needs renewing; it is shown as idle ("8 of 10 refreshed, 2 idle not asked"), and the note says "This login is idle. Checking would renew it." with a **Renew login** button (or **Sign in** when the login has ended). That one deliberate renewal waits up to 4 minutes and never stops Claude while it renews. Renewals for auto-start and the background agent wait 3 minutes after the PC wakes and while Claude's sign-in server does not answer. The MCP check and sharing connectors skip such logins. A login also ends for good on a date fixed at sign-in: you get a warning from 5 days before, and the log names the cause when an account is signed out.
+- More sign-out fixes, after a review. Linked Chrome browsers (/chrome) no longer start Claude's bridge for an idle login: the browser call says "the login of Kaya is idle ... open a chat on Kaya, or use Renew login", the Browsers view shows its browsers as "not checked (login idle)", and a chat starting reads Chrome's tool list from a file instead of starting a bridge. A bridge is never killed mid-call: it ends by itself, and keeps running when the chat that started it closes. Checks nobody asked for keep 10 minutes away from a renewal (Claude renews within 5) and look at the login again right before Claude starts. An auto-start that renews a login is never killed (it may take up to 4 minutes, and the editor or the background runner waits for it). A window that opens right after the PC woke, or a background wait that ended late, counts as a wake. Ending a chat, a phone chat or a browser task closes Claude's input first and stops it only after 15 seconds. Renew login pressed while a check runs now runs after it, a login past its end date says once that it has ended (no daily "signed out today"), and the network check goes through HTTPS_PROXY when one is set. A run that renews a login is stopped only after 25 minutes (stuck), and a second one for the same account waits while the first still runs. A click checks a login only with more than 7 minutes left. Ending a chat waits only when its login is near a renewal (otherwise it stops at once, as before), and the chat stays busy until it has ended. Sharing connectors by hand to a login that needs renewing waits after a wake or with no network ("try again in a few minutes"). Browser messages say whether the login ran out or runs out soon, and a chat on the browser's own account is told it renews it itself; the Browsers view says why an account was not asked (idle, renews soon, signed out, being updated).
+- Smaller fixes: Stop is not undone by the next automatic run, Retry failed no longer counts as "every account refreshed", an account being checked already is waited for instead of counted twice, "max tokens exceeded" is no longer shown as "not signed in", and the progress and summary are read out once by screen readers.
+- Unchanged: automatic checks still never renew an idle login, the 5-minute cadence for every account, and a manual check may still use another window's answer under 10 seconds old.
+
+## 0.24.0
+
+- The History chart now shows who used the account. When someone else used it in the range shown, each 5-hour session bar is stacked (me at the bottom in the chart color, others on top in cyan), and the weekly line is drawn in cyan where others raised it. Hover a bar for "Me (this PC)" and "Others", hover the line for "Last rise by". The legend reads "line: week used 53% (me, others)". Without others in the range the chart looks as before.
+- "Others" is now the same cyan in the meters, the chart and the phone page (it was purple in 0.23.0).
+- This PC's activity is kept for 14 days instead of 7, so this week and last week can be split. Sessions and weeks older than the activity data are not split (nothing is guessed).
+- Fixes to the estimate: replies of helper agents (subagents) now count as this PC's, a reply is no longer counted again for the next rise, and the split is not shown until the first scan has finished. The scan cache is saved and shared by all windows, so a new window reads only what changed.
+
+## 0.23.0
+
+- Usage meters now show who used the quota. If someone else uses the same Claude account (a teammate, another device, the web or phone app), the Session and Week bars split in two: your part keeps the usual color and the rest ("others") is drawn in a second color, with a small "N% others" tag. Hover the meter for "You (this PC)" and "Others (elsewhere)" in percent.
+- It is an estimate: Anthropic gives no per-device numbers, so each rise in usage is credited to this PC when Claude Code ran here for that account at that time (chat transcripts of the last 7 days, plus auto-start messages), otherwise to others. Others also includes your own claude.ai web and phone app use. Nothing is shown when others used less than 1%, and the meter looks as before.
+- The phone page shows the same split on its account bars.
+- Cheap by design: transcripts are read once, then only new lines, and at most every 90 seconds.
+
+## 0.22.0
+
+- New **MCP Servers** view in the Claude Accounts sidebar: every MCP server (from plugins, per-account servers and claude.ai connectors) with whether it is connected, failed or needs authentication, and how many accounts it works in. Open a server to see each account and its error. The worst problems come first.
+- The check runs `claude mcp list` for each signed-in account (two at a time) only when you press Check or refresh (never by itself, so opening many windows does not start many checks), and shows how long ago it ran. A result saved less than 10 minutes ago by another window shows at once. Keys in server addresses are hidden. Copy Error Detail copies one account's error.
+
+## 0.21.0
+
+- Auto-start now runs even when no editor is open. A hidden Windows scheduled task checks every 5 minutes (and after sleep or logon) and starts each signed-in account's next 5-hour window the moment the last one ends, so the windows follow one another all day and night. On by default (`claudeAccounts.autoStartInBackground`); turning it or `autoStartAll` off removes the task, and so does uninstalling.
+- When a window is due within the next 5 minutes, the check waits for it, so windows start on time instead of up to 5 minutes late.
+- A message that fails for a passing reason (no network after wake, Claude not found) is tried again after 10 minutes instead of 3 hours. A full limit still waits 3 hours.
+- A reset less than an hour away now shows the minutes left ("40 min left", "resets in 40 min", "40m") instead of "under 1h left", "<1h" or a clock time, in the panel, its tooltips and on the phone. The count updates every second.
+
+## 0.20.0
+
+- Auto-start for every account (on by default, `claudeAccounts.autoStartAll`): each signed-in account gets its next 5-hour window started on its own, right away when none is running, or the moment the current one ends. One tiny message with the cheapest model, as before. A used-up week is skipped, and a failed message is tried again after 3 hours.
+- An auto-start that falls while the PC is asleep now runs when it wakes (up to 5 hours late) instead of being dropped. The next auto-starts of that account move so the windows still follow one another.
+
 ## 0.19.0
 
 - Phone access: run **Claude Accounts: Pair Phone**, open the address it shows on your phone and type the 6-digit code. The phone stays paired. It never signs in to Claude: every chat runs on the laptop, with the account you pick.

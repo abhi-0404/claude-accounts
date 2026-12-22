@@ -37,6 +37,8 @@
     bell: svg('<path d="M4 11.5V7a4 4 0 0 1 8 0v4.5l1 1.5H3z"/><path d="M6.5 14.5a1.5 1.5 0 0 0 3 0"/>'),
     trash: svg('<path d="M2.5 4.5h11M6 4.5V3h4v1.5M4 4.5l.7 9h6.6l.7-9M6.8 7v4.5M9.2 7v4.5"/>'),
     tab: svg('<rect x="1.5" y="3" width="13" height="10.5" rx="1.5"/><path d="M1.5 6.5h13M6 3v3.5"/>'),
+    check: svg('<path d="M3 8.5l3.2 3.2L13 4.8"/>'),
+    warn: svg('<path d="M8 2.5l6 10.5H2z"/><path d="M8 6.8v3M8 11.6v.1"/>'),
     sync: svg('<path d="M13.5 8A5.5 5.5 0 0 1 3.6 11.3M2.5 8a5.5 5.5 0 0 1 9.9-3.3"/><path d="M12.6 2v2.9H9.7M3.4 14v-2.9h2.9"/>'),
   };
 
@@ -66,11 +68,20 @@
   /** A time rounded to the nearest minute: Claude sends resets like 15:29:59.84, which is 3:30, not 3:29. */
   const atMinute = (v) => new Date(Math.round(new Date(v).getTime() / 60000) * 60000);
 
-  /** "Resets today at 11:40 PM", "Resets tomorrow at 9:00 AM", "Resets Sat, Nov 14 at 9:29 AM". */
+  /** Whole minutes until a time when it is less than an hour away (rounded up, so never "0 min"), else null. */
+  function minsUntil(iso) {
+    const ms = new Date(iso).getTime() - Date.now();
+    if (!Number.isFinite(ms) || ms <= 0 || ms >= 36e5) return null;
+    return Math.min(59, Math.ceil(ms / 6e4));
+  }
+
+  /** "Resets in 42 min (at 3:30 PM)", "Resets today at 11:40 PM", "Resets tomorrow at 9:00 AM", "Resets Sat, Nov 14 at 9:29 AM". */
   function resetText(iso) {
     const d = atMinute(iso);
     if (Number.isNaN(d.getTime())) return '';
     const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    const mins = minsUntil(iso);
+    if (mins != null) return `Resets in ${mins} min (at ${time})`;
     const today = new Date();
     const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
     if (d.toDateString() === today.toDateString()) return `Resets today at ${time}`;
@@ -143,6 +154,7 @@
   document.body.innerHTML = `
     <main data-vscode-context='{"preventDefaultContextMenuItems":true}'>
       <div id="banner" role="status" aria-live="polite"></div>
+      <div id="refresh-live" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
       <div class="accounts" id="accounts" aria-label="Accounts"></div>
       ${section('sessions', 'Chats &amp; projects', '<span class="head-note" id="chats-note"></span>')}
       ${section('usage', 'Usage', '<span class="usage-head" id="usage-head"></span>')}
@@ -228,8 +240,35 @@
     }).map((x) => x.a);
   }
 
-  /** When every account was last refreshed ("1m", "4h"); the tip says how old each account's numbers are. */
+  // ---------- Refreshing every account ----------
+
+  const DONE_SHOW_MS = 3000; // the check mark of a row that was just refreshed
+  const SUMMARY_MS = 8000; // the line after a manual run
+  const NOTE_HOLD_MS = 2500; // "up to date" and the meter flash after one account's refresh
+  const flashed = new Map(); // account key -> the answer (liveInfo.result.at) whose changed meters already flashed
+  let lastRefreshClick = 0; // when Refresh all was clicked: a second click this soon is not meant as Stop
+  const STOP_GUARD_MS = 500;
+  /** What a screen reader hears about a run: its start and its summary, said once from one live region. */
+  function announceRun() {
+    const r = manualRun();
+    const text = !r ? '' : r.finishedAt ? (r.summary ? r.summary.text : '') : `Refreshing the usage of ${r.total} account${r.total === 1 ? '' : 's'}`;
+    const el = $('#refresh-live');
+    if (el && el.textContent !== text) el.textContent = text;
+  }
+  /** The manual run being shown (going on, or ended in the last few seconds), or null. */
+  const manualRun = () => (state.refreshRun && state.refreshRun.manual ? state.refreshRun : null);
+  const runGoing = () => {
+    const r = manualRun();
+    return Boolean(r && !r.finishedAt);
+  };
+
+  /** When every account was last refreshed ("1m", "4h"), or while a run goes "3/10"; the tip says how old each account's numbers are. */
   function refreshedAll() {
+    const r = manualRun();
+    if (r && !r.finishedAt) {
+      const queued = r.queue.length;
+      return `<span class="age run-progress" title="${esc(`${r.done} of ${r.total} accounts done${queued ? `, ${queued} waiting` : ''}${r.failed.length ? `, ${r.failed.length} failed` : ''}`)}">${r.done}/${r.total}</span>`;
+    }
     const at = state.refreshedAllAt;
     if (!at) return '';
     const each = state.groups.flatMap((g) => g.accounts).map((a) => {
@@ -240,17 +279,51 @@
     return `<span class="age" data-ago-short="${at}" title="${esc([`All accounts refreshed ${agoLong(at)}`, 'Refreshes by itself every 5 minutes while this panel is open. Last updated:', ...each].join('\n'))}">${ago(at)}</span>`;
   }
 
+  /** The header button: refresh all, or (while a run goes) stop it. */
+  function refreshAllButton() {
+    const r = manualRun();
+    const going = Boolean(r && !r.finishedAt);
+    // The arrows keep turning; the square in the middle says a click stops the run.
+    if (going && r.stopped) return `<button class="icon-btn sync refresh-all spin stop" data-act="stopRefresh" title="Stopping after the checks in progress..." aria-label="Stopping" disabled>${I.sync}<i class="stop-sq" aria-hidden="true"></i></button>`;
+    if (going) return `<button class="icon-btn sync refresh-all spin stop" data-act="stopRefresh" title="Stop refreshing" aria-label="Stop refreshing">${I.sync}<i class="stop-sq" aria-hidden="true"></i></button>`;
+    return `<button class="icon-btn sync refresh-all" data-act="refreshAll" title="Refresh the usage of every account" aria-label="Refresh the usage of every account">${I.sync}</button>`;
+  }
+
+  /** A small mark at the end of an account row: waiting, checking, just refreshed or failed. */
+  function rowMark(a) {
+    const r = manualRun();
+    const mark = (kind, icon, tip, extra) => `<span class="rs ${kind}" role="img" aria-label="${esc(tip)}" title="${esc(tip)}"${extra || ''}>${icon}</span>`;
+    if ((a.live && a.live.checking) || (r && !r.finishedAt && r.current.includes(a.key))) return mark('checking', I.sync, 'Checking usage...');
+    if (!r) return '';
+    const idle = (r.notAsked || []).find((x) => x.key === a.key);
+    if (idle) return mark('idle', I.clock, idle.text);
+    const f = r.failed.find((x) => x.key === a.key);
+    if (f) return mark('failed', I.warn, `Could not refresh: ${f.text}${f.text === 'Unknown error' && f.raw ? `\n${f.raw}` : ''}`);
+    const at = r.doneAt && r.doneAt[a.key];
+    if (at && Date.now() - at < DONE_SHOW_MS) return mark('done', I.check, 'Refreshed', ` data-done-at="${at}"`);
+    if (!r.finishedAt && r.queue.includes(a.key)) return mark('queued', '<i></i>', 'Waiting to be checked');
+    return '';
+  }
+
+  /** The line after a manual run for a few seconds: what happened, and a way to retry the accounts that failed. */
+  function refreshSummary() {
+    const r = manualRun();
+    if (!r || !r.finishedAt || !r.summary || Date.now() - r.finishedAt >= SUMMARY_MS) return '';
+    const retry = r.summary.retry || [];
+    return `<div class="refresh-sum${r.failed.length || (r.notAsked || []).length ? ' bad' : ''}" data-hide-at="${r.finishedAt + SUMMARY_MS}">${r.failed.length || (r.notAsked || []).length ? I.warn : I.check}<span class="txt">${esc(r.summary.text)}</span>${retry.length ? `<button class="link" data-act="retryFailed" data-keys="${esc(JSON.stringify(retry))}">Retry failed</button>` : ''}</div>`;
+  }
   function renderAccounts() {
     $('#accounts').innerHTML = state.groups
-      .map((g) => {
+      .map((g, gi) => {
         const closed = !isOpen(`g:${g.name}`);
         return `<div class="group ${closed ? 'closed' : ''}">
           <div class="group-head">
             <button class="toggle" data-toggle="g:${esc(g.name)}" aria-expanded="${!closed}">${I.chev}<span class="ellipsis">${esc(g.name)}</span><span class="count">${g.accounts.length}</span></button>
-            ${refreshedAll()}<button class="icon-btn sync refresh-all ${state.refreshingAll ? 'spin' : ''}" data-act="refreshAll" title="${state.refreshingAll ? 'Refreshing every account...' : 'Refresh the usage of every account'}" aria-label="Refresh the usage of every account"${state.refreshingAll ? ' disabled' : ''}>${I.sync}</button>
+            ${refreshedAll()}${refreshAllButton()}
             <button class="icon-btn sort-btn ${ui.sortAccounts === 'manual' ? '' : 'on'}" data-act="sortAccounts" aria-pressed="${ui.sortAccounts !== 'manual'}" title="${ui.sortAccounts === 'manual' ? 'Your own order. Click to sort by the weekly reset, soonest first.' : 'Sorted by the weekly reset, soonest first. Click for your own order.'}" aria-label="Sort accounts by weekly reset">${I.sort}</button>
             <button class="icon-btn" data-act="add" data-group="${esc(g.name)}" title="Add an account to ${esc(g.name)}" aria-label="Add an account to ${esc(g.name)}">${I.plus}</button>
           </div>
+          ${gi === 0 ? refreshSummary() : ''}
           <div class="group-body" role="list">${g.accounts.length ? '<div class="acct-head" aria-hidden="true"><span class="name" title="Your Claude accounts">Account</span><span class="first" title="Session (5 hour) usage">5h</span><span class="week-head" title="Weekly (7 day) usage, and the time until it resets"><span>Week</span><span class="until">Reset</span></span><span class="use" title="The account Claude uses now, or a button to switch to another">Use</span></div>' : ''}${orderedAccounts(g.accounts).map(accountRow).join('')}${g.accounts.length === 1 ? '<div class="hint">Have another Claude account? <button class="link" data-act="add">Add it</button> to switch in one click.</div>' : ''}</div>
         </div>`;
       })
@@ -310,7 +383,7 @@
       const cell = row.querySelector('.acct-name');
       const label = row.querySelector('.acct-label');
       const bell = row.querySelector('.acct-bell');
-      const tight = Boolean(cell && label && bell) && label.scrollWidth + 17 > cell.clientWidth;
+      const tight = Boolean(cell && label && bell) && label.scrollWidth + 17 + (row.querySelector('.rs') ? 15 : 0) > cell.clientWidth;
       row.classList.toggle('bell-on-pic', tight);
     });
   }
@@ -339,7 +412,7 @@
     return `<div class="acct ${a.status} ${sel ? 'sel' : ''} ${a.active ? 'active' : ''}" role="listitem" tabindex="0" draggable="true" data-key="${esc(a.key)}" aria-current="${sel}" title="${esc(tip)}"
         data-vscode-context="${ctx({ webviewSection: 'account', accountKey: a.key, isActive: a.active, signedIn: a.status === 'signedIn', signedOut: a.status === 'signedOut' })}">
       <span class="avatar${avatarText(a.label, a).length > 1 ? ' two' : ''}"><span class="av-letter">${esc(avatarText(a.label, a))}</span>${picBell(a)}</span>
-      <span class="acct-name"><span class="acct-label ellipsis">${esc(a.label)}</span>${alertIcon(a)}</span>
+      <span class="acct-name"><span class="acct-label ellipsis">${esc(a.label)}</span>${alertIcon(a)}${rowMark(a)}</span>
       ${use}
       <span class="acct-side">${side}</span>
     </div>`;
@@ -365,7 +438,7 @@
   const dayTime = (ms) => atMinute(ms).toLocaleString([], { weekday: 'short', hour: 'numeric', minute: '2-digit' });
 
 
-  let chartModel = null; // what the chart shows, for the mouse tracker: { start, span, segs: [{ c (curve), lineStart, lineEnd }] }
+  let chartModel = null; // what the chart shows, for the mouse tracker: { start, span, segs: [{ c (curve), lineStart, lineEnd }], rises (times others raised the line), from }
 
   /** Mouse over the chart: the weekly line if the mouse is on it, else the session bar under it, else nothing. */
   function track(e) {
@@ -410,7 +483,15 @@
     tr.style.left = `${frac * 100}%`;
     tr.firstElementChild.style.bottom = `${clamp(v)}%`;
     const rounded = Math.round(v * 10) / 10;
-    const text = [`${fmtDay(t)} · ${shortTime(t)}`, `Week used|${rounded}%`, `Week left|${Math.round((100 - rounded) * 10) / 10}%`].join('\n');
+    const rows = [`${fmtDay(t)} · ${shortTime(t)}`, `Week used|${rounded}%`, `Week left|${Math.round((100 - rounded) * 10) / 10}%`];
+    if (m.rises) {
+      // Who caused the latest rise at or before this point (only where local activity is known).
+      let rise = null;
+      for (let i = 1; i < seg.c.P.length && seg.c.P[i].t <= t; i += 1) if (seg.c.P[i].v > seg.c.P[i - 1].v) rise = seg.c.P[i].t;
+      if (rise != null && m.rises.has(rise)) rows.push('Last rise by|others');
+      else if (rise != null && m.mine && m.mine.has(rise)) rows.push('Last rise by|me (this PC)'); // a rise that was not judged shows no row
+    }
+    const text = rows.join('\n');
     const y = yOf(v);
     showTip({ dataset: { tip: text }, getBoundingClientRect: () => ({ left: e.clientX, top: y - 6, bottom: y + 10, width: 0, height: 16 }) });
     return true;
@@ -597,6 +678,46 @@
     return d;
   }
 
+  const SPLIT_NOTE = 'Estimated from when this PC was active. Others also includes your own claude.ai web or phone app use.';
+
+  /** SVG path of the curve between its points i0 and i1 (a run of one color). */
+  function curveRunPath(c, X, Y, i0, i1) {
+    const { P, m } = c;
+    const f = (n) => Math.round(n * 100) / 100;
+    let d = `M${f(X(P[i0].t))} ${f(Y(P[i0].v))}`;
+    for (let i = i0; i < i1; i += 1) {
+      const h = P[i + 1].t - P[i].t;
+      d += `C${f(X(P[i].t + h / 3))} ${f(Y(P[i].v + (m[i] * h) / 3))} ${f(X(P[i + 1].t - h / 3))} ${f(Y(P[i + 1].v - (m[i + 1] * h) / 3))} ${f(X(P[i + 1].t))} ${f(Y(P[i + 1].v))}`;
+    }
+    return d;
+  }
+
+  /**
+   * One session bar split into "me" (this PC) and "others", from the attribution of that window, or null when the
+   * window is not covered by local activity (older than it, or without readings). Whole numbers add up to the peak.
+   */
+  function barSplit(q, at) {
+    if (!at || !(q.start >= at.from)) return null;
+    const r = (at.slots || []).find((x) => x[0] === q.start);
+    if (!r) return null;
+    const me = Math.max(0, Math.round(r[1]));
+    const ot = Math.max(0, Math.round(r[1] + r[2]) - me);
+    const total = r[1] + r[2];
+    return { me, ot, meShare: ot === 0 || !(total > 0) ? 100 : (r[1] / total) * 100 }; // no sliver of the other color for a rounded-away part
+  }
+
+  /** Time ranges of the weekly line that others raised: runs of curve points [i0, i1] (indexes into c.P). */
+  function otherRuns(P, rises, from) {
+    const runs = [];
+    for (let i = 1; i < P.length; i += 1) {
+      if (!(P[i].t >= from) || !rises.has(P[i].t)) continue;
+      const last = runs[runs.length - 1];
+      if (last && last[1] === i - 1) last[1] = i;
+      else runs.push([i - 1, i]);
+    }
+    return runs;
+  }
+
   /** The weekly-limit points of one cycle (reset to reset): 0% at the reset, each recorded value, and now when it is the current cycle. */
   function cyclePoints(series, cs, ce, now, isCurrent, cur) {
     const inCycle = series.weekly.filter((p) => p.at >= cs && p.at < ce && p.at <= now).sort((p, q) => p.at - q.at);
@@ -761,18 +882,32 @@
     }
     if (now > start && now < end) marks += `<div class="mark now" style="left:${x(now)}%"></div><div class="future" style="left:${x(now)}%"></div>`;
 
+    // Who used what: only when someone else used this account in the range shown (otherwise the chart is as before).
+    const at = w.attrib || null;
+    const rises = new Set(at ? at.rises : []); // times the weekly number rose by others' use
+    const mineRises = new Set(at ? at.mine || [] : []); // and by this PC's use (the rest are not judged)
+    // Rises by others that fall on a point of the drawn line, inside the range shown.
+    const drawnRises = [];
+    if (at) for (const c of cycles) for (let i = 1; i < c.P.length; i += 1) if (c.P[i].t >= Math.max(start, at.from) && c.P[i].t < end && rises.has(c.P[i].t)) drawnRises.push(c.P[i]);
+    const showSplit = Boolean(at) && (slots.some((q) => { const b = barSplit(q, at); return b && b.ot >= 1; }) || drawnRises.length > 0);
+
     // Behind: each 5-hour session where it happened; height = how much of it was used.
     const bars = slots
       .map((q) => {
         const cp = now >= q.start && now < q.end;
-        const spoken = `${shortTime(q.start)} to ${shortTime(q.end)}, ${fmtDay(q.start)}, session used ${q.peak}%`;
+        const bs = showSplit ? barSplit(q, at) : null;
+        const spoken = `${shortTime(q.start)} to ${shortTime(q.end)}, ${fmtDay(q.start)}, session used ${q.peak}%${bs ? `, me ${bs.me}%, others ${bs.ot}%` : ''}`;
         const tip = [
           `${fmtDay(q.start)} · ${shortTime(q.start)} to ${shortTime(q.end)}${cp ? ' · now' : ''}`,
           `Session used|${q.peak}%`,
+          bs ? `Me (this PC)|${bs.me}%` : '',
+          bs ? `Others|${bs.ot}%` : '',
+          showSplit && !bs ? (q.start < at.from ? 'Not split: no local history this far back' : 'Not split: no usage readings in this session') : '',
           `Session left|${Math.max(0, 100 - q.peak)}%`,
           q.weeklyUsed ? `Added to week|+${q.weeklyUsed}%` : '',
         ].filter(Boolean).join('\n');
-        return `<div class="sbar ${cp ? 'current' : ''}" role="img" aria-label="${esc(spoken)}" data-tip="${esc(tip)}" style="left:${x(q.start)}%;width:${x(q.end) - x(q.start)}%;height:${Math.max(3, clamp(q.peak))}%"></div>`;
+        const inner = bs ? `<i class="me" style="height:${Math.round(bs.meShare * 10) / 10}%"></i>${bs.meShare < 100 ? `<i class="ot" style="height:${Math.round((100 - bs.meShare) * 10) / 10}%"></i>` : ''}` : '';
+        return `<div class="sbar ${cp ? 'current' : ''}${bs ? ' split' : ''}" role="img" aria-label="${esc(spoken)}" data-tip="${esc(tip)}" style="left:${x(q.start)}%;width:${x(q.end) - x(q.start)}%;height:${Math.max(3, clamp(q.peak))}%">${inner}</div>`;
       })
       .join('');
     const sessionsPlot = `${bands}<div class="gl" style="bottom:50%"><i>50%</i></div><div class="gl" style="bottom:100%"><i>100%</i></div>${marks}${bars}`;
@@ -783,6 +918,7 @@
     const segs = [];
     let path = '';
     let area = '';
+    let othersPath = ''; // the parts of the line that others raised, drawn over it in their color
     let nowDot = '';
     for (const c of cycles) {
       if (!c.P.length) continue;
@@ -791,17 +927,18 @@
       path += p;
       area += `${p}V100H${Math.round(X(c.P[0].t) * 100) / 100}Z`;
       segs.push({ c: curve, lineStart: c.P[0].t, lineEnd: c.lineEnd });
+      if (showSplit) for (const [i0, i1] of otherRuns(c.P, rises, at.from)) othersPath += curveRunPath(curve, X, Y, i0, i1);
       if (c.k === 0 && c.lineEnd > start && c.lineEnd <= end) nowDot = `<div class="wdot nowdot" style="left:${x(c.lineEnd)}%;bottom:${clamp(c.reached)}%"></div>`;
     }
-    chartModel = segs.length ? { start, span, segs } : null; // what the mouse tracker reads
+    chartModel = segs.length ? { start, span, segs, rises: showSplit ? rises : null, mine: mineRises, from: at ? at.from : 0 } : null; // what the mouse tracker reads
     const zoom = [1, 2, 4].includes(ui.zoom) ? ui.zoom : 1;
-    html += `<div class="chart z${zoom}" id="chart" tabindex="0" role="group" aria-label="Weekly limit and 5-hour sessions, ${esc(rangeText)}${weekNum != null ? `, ${weekNum}% ${monthly ? 'on average per week' : 'used'}` : ''}" data-now="${now > start && now <= end ? x(now) : ''}">
+    html += `<div class="chart z${zoom}" id="chart" tabindex="0" role="group" aria-label="Weekly limit and 5-hour sessions, ${esc(rangeText)}${weekNum != null ? `, ${weekNum}% ${monthly ? 'on average per week' : 'used'}` : ''}${showSplit ? `, others raised the weekly line ${drawnRises.length} time${drawnRises.length === 1 ? '' : 's'} in this range` : ''}" data-now="${now > start && now <= end ? x(now) : ''}">
         <div class="chart-inner" style="width:${zoom * 100}%">
-          <div class="plot sessions" id="plot">${sessionsPlot}${path ? `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path class="area" d="${area}"/><path class="halo" d="${path}" vector-effect="non-scaling-stroke"/><path d="${path}" vector-effect="non-scaling-stroke"/></svg>` : slots.length ? '' : `<div class="empty-plot">No usage recorded this ${unit}</div>`}${nowDot}<div class="track" id="track" hidden><i></i></div></div>
+          <div class="plot sessions" id="plot">${sessionsPlot}${path ? `<svg viewBox="0 0 1000 100" preserveAspectRatio="none" aria-hidden="true"><path class="area" d="${area}"/><path class="halo" d="${path}" vector-effect="non-scaling-stroke"/><path d="${path}" vector-effect="non-scaling-stroke"/>${othersPath ? `<path class="oth" d="${othersPath}" vector-effect="non-scaling-stroke"/>` : ''}</svg>` : slots.length ? '' : `<div class="empty-plot">No usage recorded this ${unit}</div>`}${nowDot}<div class="track" id="track" hidden><i></i></div></div>
           <div class="xlabels">${labels}</div>
         </div>
       </div>
-      <div class="legend"><span class="lg-week" title="How much of the weekly limit was used over time. Move the mouse onto the line to read it.">line: week used${isNow && cur != null ? ` ${cur}%` : ''}</span><span class="lg-bars" title="Each bar is one 5-hour session. Its height is how much of that session you used.">bars: session used</span>
+      <div class="legend"><span class="lg-week" title="${esc(`How much of the weekly limit was used over time. Move the mouse onto the line to read it.${showSplit ? `\n${SPLIT_NOTE}` : ''}`)}">line: week used${isNow && cur != null ? ` ${cur}%` : ''}${showSplit ? ' <span class="lg-split">(<i class="lg-dash me"></i>me <i class="lg-dash ot"></i>others)</span>' : ''}</span><span class="lg-bars" title="${esc(`Each bar is one 5-hour session. Its height is how much of that session was used.${showSplit ? `\nThe lower part is this PC (me), the upper part is others.\nGrey bars are before this PC's activity history (14 days) and are not split.\n${SPLIT_NOTE}` : ''}`)}">bars: session used${showSplit ? ' <i class="lg-stack" aria-hidden="true"><b class="me"></b><b class="ot"></b></i>' : ''}</span>
         <span class="zoom" role="group" aria-label="Zoom"><button class="icon-btn" data-act="zoomOut" title="Zoom out" aria-label="Zoom out"${zoom === 1 ? ' disabled' : ''}>${I.minus}</button><button class="icon-btn" data-act="zoomIn" title="Zoom in. Drag the chart to move; drag past the edge for another ${unit}." aria-label="Zoom in"${zoom === 4 ? ' disabled' : ''}>${I.plus}</button></span>
       </div>`;
 
@@ -981,10 +1118,12 @@
   // ---------- Account & usage ----------
 
 
-  /** "5:10 PM" today, "tomorrow 9 AM", else "Sat 9:30 AM". */
+  /** "in 42 min" under an hour away, "5:10 PM" today, "tomorrow 9 AM", else "Sat 9:30 AM". */
   function resetShort(iso) {
     const d = atMinute(iso);
     if (Number.isNaN(d.getTime())) return '';
+    const mins = minsUntil(iso);
+    if (mins != null) return `in ${mins} min`;
     const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' }).replace(':00', '');
     const today = new Date();
     const tomorrow = new Date(today.getFullYear(), today.getMonth(), today.getDate() + 1);
@@ -993,37 +1132,59 @@
     return `${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
   }
 
-  /** "3d", "19h", "<1h": time until a reset, for the account list. Whole days once a day or more away. */
+  /** "3d", "19h", "42m": time until a reset, for the account list. Whole days once a day or more away. */
   function untilShort(iso) {
     const ms = atMinute(iso).getTime() - Date.now();
     if (!Number.isFinite(ms) || ms <= 0) return '';
     if (ms >= 864e5) return `${Math.floor(ms / 864e5)}d`;
     if (ms >= 36e5) return `${Math.floor(ms / 36e5)}h`;
-    return '<1h';
+    return `${minsUntil(iso) || 1}m`;
   }
 
-  /** "5 days left", "1 day left", "6h left", "under 1h left". */
+  /** "5 days left", "1 day left", "6h left", "42 min left". */
   function leftText(iso) {
     const ms = new Date(iso).getTime() - Date.now();
     if (!Number.isFinite(ms) || ms <= 0) return '';
     const days = Math.floor(ms / 864e5);
     if (days >= 1) return `${days} day${days === 1 ? '' : 's'} left`;
     const hours = Math.floor(ms / 36e5);
-    return hours >= 1 ? `${hours}h left` : 'under 1h left';
+    return hours >= 1 ? `${hours}h left` : `${minsUntil(iso) || 1} min left`;
   }
 
-  function meter(label, limit, kind, extraTip) {
+  /**
+   * How a meter is cut into "you" and "others" (attribution.js), or null when there is nothing to show.
+   * p: the percent shown; split: { mine, others } in points. Whole numbers add up to p.
+   */
+  function splitView(p, split) {
+    if (!split || !(split.others >= 1) || !(p > 0)) return null;
+    const mine = Math.max(0, Math.round(split.mine));
+    const others = Math.max(0, Math.round(split.mine + split.others) - mine);
+    const mineW = Math.max(0, Math.min(100, split.mine));
+    const othersW = Math.max(0, Math.min(100 - mineW, split.others));
+    return {
+      mine,
+      others,
+      mineW,
+      othersW,
+      tip: `You (this PC): ${mine}%\nOthers (elsewhere): ${others}%\nEstimated from when this PC was active. Others also includes your own claude.ai web or phone app use.`,
+      aria: `you ${mine}%, others ${others}%`,
+    };
+  }
+
+  function meter(label, limit, kind, extraTip, split, flash) {
     if (!limit) return `<div class="meter"><div class="meter-top"><span>${label}</span><span class="pct muted">No data</span></div></div>`;
     const p = Number(limit.percent) || 0;
     const level = p >= 100 ? 'full' : p >= 80 || limit.severity === 'warning' ? 'warn' : '';
     const when = limit.resetsAt ? `resets ${resetShort(limit.resetsAt)}` : limit.resetAt ? 'just reset' : '';
+    const sv = splitView(p, split);
     const tip = [
       limit.resetsAt ? resetText(limit.resetsAt) : limit.resetAt ? `Reset at ${new Date(limit.resetAt).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}, starting fresh. Your next message confirms it.` : '',
       extraTip || '',
+      sv ? sv.tip : '',
     ].filter(Boolean).join('\n');
-    return `<div class="meter ${level}" title="${esc(tip)}">
-      <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${kind === 'weekly' && limit.resetsAt && leftText(limit.resetsAt) ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}">${leftText(limit.resetsAt)}</span>` : ''}<span class="pct">${p}%</span></div>
-      <div class="bar" role="progressbar" aria-label="${label}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100"><i style="width:${clamp(p)}%"></i></div>
+    return `<div class="meter ${level}${flash ? ' flash' : ''}" title="${esc(tip)}">
+      <div class="meter-top"><span class="ellipsis">${label}${when ? ` <span class="when" ${limit.resetsAt ? `data-reset-short="${esc(limit.resetsAt)}"` : ''}>${esc(when)}</span>` : ''}</span>${kind === 'weekly' && limit.resetsAt && leftText(limit.resetsAt) ? `<span class="left-pill" data-left="${esc(limit.resetsAt)}">${leftText(limit.resetsAt)}</span>` : ''}${sv ? `<span class="split-tag" aria-hidden="true"><i></i>${sv.others}% others</span>` : ''}<span class="pct">${p}%</span></div>
+      <div class="bar${sv ? ' split' : ''}" role="progressbar" aria-label="${label}${sv ? `: ${sv.aria}` : ''}" aria-valuenow="${p}" aria-valuemin="0" aria-valuemax="100">${sv ? `<i style="width:${sv.mineW}%"></i><i class="others" style="width:${sv.othersW}%"></i>` : `<i style="width:${clamp(p)}%"></i>`}</div>
     </div>`;
   }
 
@@ -1146,10 +1307,36 @@
     </div>`;
   }
 
+  /**
+   * A login that needs renewing is never renewed by a refresh, only by a deliberate click here ("Renew login"):
+   * starting Claude renews it, and a renewal that is cut off or refused signs the account out. A login that has
+   * ended or has no tokens cannot be renewed: it needs a sign-in.
+   */
+  function idleNote(a, lv) {
+    const k = esc(a.key);
+    if (lv.idle === 'busy') return `<p class="note">Claude is updating this login right now. <button class="link" data-act="refreshUsage" data-key="${k}" aria-label="Retry usage check for ${esc(a.label)}">Retry</button></p>`;
+    if (lv.idle === 'empty' || lv.ended) {
+      const why = lv.idle === 'empty' ? 'This login has no tokens.' : 'This login has ended and cannot be renewed.';
+      return `<p class="note warn-note fail">${I.warn}<span>${why} Sign in again to see its usage.</span> <button class="link" data-act="signIn" data-key="${k}">Sign in</button></p>`;
+    }
+    const wait = lv.renewWait === 'waking' ? ' The PC just woke up: wait a few minutes first.' : lv.renewWait === 'offline' ? " Claude's sign-in server did not answer: check the network first." : '';
+    return `<p class="note" title="Starts Claude once to renew the login. Never done by a refresh, because a renewal that is cut off signs the account out.">This login is idle. Checking would renew it.${wait} <button class="link" data-act="renewLogin" data-key="${k}">Renew login</button></p>`;
+  }
+
+  /** Why a refresh failed, in plain words, with the raw message on hover and a Retry button. */
+  function failNote(a, lv, hasNumbers) {
+    const why = lv.reason || { text: 'Unknown error' };
+    const retry = lv.checking
+      ? '<button class="link" disabled>Retrying...</button>'
+      : `<button class="link" data-act="refreshUsage" data-key="${esc(a.key)}" aria-label="Retry usage check for ${esc(a.label)}">Retry</button>`;
+    return `<p class="note warn-note fail" title="${esc(`Claude said: ${lv.error}`)}">${I.warn}<span>${esc(why.text)}.${hasNumbers ? ' Showing the last saved numbers.' : ''}</span> ${retry}</p>`;
+  }
+
   function renderUsage() {
     const a = selected();
     const body = $('#limits');
     $('#usage-head').innerHTML = '';
+    body.classList.remove('checking');
     if (!a) {
       body.innerHTML = '<p class="note">Add an account with the + button.</p>';
       return;
@@ -1172,6 +1359,12 @@
 
     const u = a.usage;
     const lv = a.live || {};
+    const fresh = lv.result && Date.now() - lv.result.at < NOTE_HOLD_MS ? lv.result : null; // the answer that just came
+    const upToDate = Boolean(fresh && fresh.manual && !fresh.changed.length);
+    const firstShown = Boolean(fresh && flashed.get(a.key) !== fresh.at); // flash once per answer, not on every redraw
+    if (fresh) flashed.set(a.key, fresh.at);
+    const moved = (m) => Boolean(firstShown && fresh.changed.includes(m));
+    body.classList.toggle('checking', Boolean(u && lv.checking)); // the old numbers stay, shimmering, until the answer
     const relayOn = state.relay === 'on' || state.relay === 'chatTab';
     const isLiveNow = Boolean(u && u.live && Date.now() - u.fetchedAt < 30 * 60 * 1000);
     const ageTip =
@@ -1185,16 +1378,15 @@
       (lv.checkedAt ? `
 Last asked Claude: ${new Date(lv.checkedAt).toLocaleTimeString()}` : '');
     // Freshness and refresh live in the section header, so the body is only the numbers.
-    $('#usage-head').innerHTML = `${isLiveNow ? '<span class="live-dot" aria-label="live" title="Live"></span>' : ''}${u && u.fetchedAt ? `<span class="age" data-ago-short="${u.fetchedAt}" title="${esc(`Updated ${agoLong(u.fetchedAt)}. ${ageTip}`)}">${ago(u.fetchedAt)}</span>` : ''}<button class="icon-btn sync ${lv.checking ? 'spin' : ''}" data-act="refreshUsage" data-key="${esc(a.key)}" title="Check usage now" aria-label="Check usage now"${lv.checking ? ' disabled' : ''}>${I.sync}</button>`;
-    if (lv.idle === 'expired') html += `<p class="note" title="Checking would make Claude renew the login in the background, and a refused renewal signs the account out.">Idle: this login's access token has run out, so automatic checks are paused. Press refresh or use the account to renew it.</p>`;
-    else if (lv.idle === 'empty') html += `<p class="note warn-note">This login has no tokens. Sign in again to see its usage.</p>`;
-    else if (lv.error) html += `<p class="note warn-note" title="${esc(lv.error)}">Could not refresh just now. Showing the last saved numbers.</p>`;
+    $('#usage-head').innerHTML = `${isLiveNow ? '<span class="live-dot" aria-label="live" title="Live"></span>' : ''}${u && u.fetchedAt ? `<span class="age" data-ago-short="${u.fetchedAt}"${upToDate ? ` data-hold="up to date" data-hold-until="${fresh.at + NOTE_HOLD_MS}"` : ''} title="${esc(`Updated ${agoLong(u.fetchedAt)}. ${ageTip}`)}">${upToDate ? 'up to date' : ago(u.fetchedAt)}</span>` : ''}<button class="icon-btn sync ${lv.checking ? 'spin' : ''}" data-act="refreshUsage" data-key="${esc(a.key)}" title="Check usage now" aria-label="Check usage now"${lv.checking ? ' disabled' : ''}>${I.sync}</button>`;
+    if (lv.idle) html += idleNote(a, lv);
+    else if (lv.error) html += failNote(a, lv, Boolean(u));
     if (!u) {
       html += `<p class="note">${lv.checking ? 'Asking Claude for usage…' : 'No usage yet. It appears after your first message with this account.'}</p>`;
     } else {
       const split = u.breakdown && u.breakdown.length ? `This week: ${u.breakdown.map((b) => `${b.name} ${b.percent}%`).join(', ')}` : '';
-      html += meter('Session', u.session, 'session', 'The 5-hour limit');
-      html += meter('Week', u.weekly, 'weekly', ['The 7-day limit', split].filter(Boolean).join('\n'));
+      html += meter('Session', u.session, 'session', 'The 5-hour limit', a.split && a.split.session, moved('session'));
+      html += meter('Week', u.weekly, 'weekly', ['The 7-day limit', split].filter(Boolean).join('\n'), a.split && a.split.weekly, moved('weekly'));
       html += sessionsGraph(a);
       if (u.extra) {
         const pct = u.extra.percent != null ? u.extra.percent : u.extra.limit ? (u.extra.used / u.extra.limit) * 100 : 0;
@@ -1419,6 +1611,7 @@ Output: ${num(r.output)} tokens`;
     renderUsage();
     renderUsageMore();
     applyClosed();
+    announceRun();
   }
 
   /** Updates times and "active" dots in place, without redrawing (keeps hover and focus). */
@@ -1429,7 +1622,9 @@ Output: ${num(r.output)} tokens`;
     document.querySelectorAll('[data-reset-short]').forEach((el) => (el.textContent = `resets ${resetShort(el.dataset.resetShort)}`));
     document.querySelectorAll('[data-left]').forEach((el) => (el.textContent = leftText(el.dataset.left)));
     document.querySelectorAll('[data-until]').forEach((el) => (el.textContent = untilShort(el.dataset.until)));
-    document.querySelectorAll('[data-ago-short]').forEach((el) => (el.textContent = ago(Number(el.dataset.agoShort))));
+    document.querySelectorAll('[data-ago-short]').forEach((el) => (el.textContent = el.dataset.hold && Date.now() < Number(el.dataset.holdUntil) ? el.dataset.hold : ago(Number(el.dataset.agoShort))));
+    document.querySelectorAll('.rs.done').forEach((el) => el.classList.toggle('gone', Date.now() - Number(el.dataset.doneAt) >= DONE_SHOW_MS));
+    document.querySelectorAll('.refresh-sum').forEach((el) => (el.hidden = Date.now() >= Number(el.dataset.hideAt)));
     document.querySelectorAll('.sess').forEach((el) => {
       const dot = el.querySelector('.sdot');
       dot.classList.toggle('live', Date.now() - Number(el.dataset.mtime) < ACTIVE_MS);
@@ -1459,8 +1654,24 @@ Output: ${num(r.output)} tokens`;
       case 'newSession': return send('newSession', { key });
       case 'refreshAll': {
         el.classList.add('spin');
+        lastRefreshClick = Date.now();
+        return send('refreshAll'); // the button stays: while a run goes it stops the run
+      }
+      case 'stopRefresh': return Date.now() - lastRefreshClick < STOP_GUARD_MS ? undefined : send('stopRefresh'); // a double click is not a Stop
+      case 'renewLogin': {
         el.disabled = true;
-        return send('refreshAll');
+        el.textContent = 'Renewing...';
+        return send('renewLogin', { key });
+      }
+      case 'retryFailed': {
+        let keys = [];
+        try {
+          keys = JSON.parse(el.dataset.keys || '[]');
+        } catch {
+          keys = [];
+        }
+        lastRefreshClick = Date.now();
+        return send('refreshAll', { keys });
       }
       case 'refreshUsage': {
         el.classList.add('spin');

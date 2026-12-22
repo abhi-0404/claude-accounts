@@ -88,10 +88,32 @@ test('timeline of one auto-start: waits for the reset, fires once just after, th
   assert.deepEqual(at(T + 2 * MIN), { due: 0, missed: 0 }, 'gone after firing');
 });
 
-test('VS Code closed over the start: dropped and reported, never sent late', () => {
+test('PC asleep over the start: sent on wake while still inside its window, dropped after it', () => {
   const list = a.add([], { key: 'k', start: T }, T - H).list;
-  assert.equal(a.due(list, T + 30 * MIN).length, 0);
-  assert.equal(a.missed(list, T + 30 * MIN).length, 1);
+  assert.equal(a.due(list, T + 30 * MIN).length, 1, 'woke 30 minutes late: sent now');
+  assert.equal(a.late(list[0], T + 30 * MIN), true);
+  assert.equal(a.missed(list, T + 30 * MIN).length, 0);
+  assert.equal(a.due(list, T + 5 * H + MIN).length, 0, 'woke after the whole window: not sent');
+  assert.equal(a.missed(list, T + 5 * H + MIN).length, 1, 'and reported');
+});
+
+test('21 Dec: due 16:50, asleep 15:54-18:17, sent at 18:18; the next windows follow the new one', () => {
+  const at = (h, m) => Date.UTC(2026, 11, 21, h, m) - (5 * 60 + 30) * MIN; // India time
+  let list = [at(16, 50), at(21, 50), at(26, 50), at(31, 50), at(36, 50)].map((start) => ({ key: 'ds', start, auto: true }));
+  list.push({ key: 'ab', start: at(19, 10), auto: true });
+  const wake = at(18, 18);
+  const { send } = a.pickDue(list, wake);
+  assert.deepEqual(send.map((x) => x.start), [at(16, 50)]);
+  assert.equal(a.late(send[0], wake), true);
+  list = a.reflow(a.remove(list, send[0]), 'ds', wake);
+  assert.deepEqual(list.filter((x) => x.key === 'ds').map((x) => x.start), [at(23, 18), at(28, 18), at(33, 18), at(38, 18)], 'one after another from the late window');
+  assert.ok(list.filter((x) => x.key === 'ds').every((x) => x.auto), 'still marked as filled in');
+  assert.deepEqual(list.filter((x) => x.key === 'ab').map((x) => x.start), [at(19, 10)], 'other accounts untouched');
+});
+
+test('reflow leaves schedules that already start after the new window alone', () => {
+  const list = [{ key: 'k', start: T + 2 * H }, { key: 'k', start: T + 12 * H }];
+  assert.deepEqual(a.reflow(list, 'k', T).map((x) => x.start), [T + 5 * H, T + 12 * H]);
 });
 
 test('skip rules at fire time', () => {

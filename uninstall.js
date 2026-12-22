@@ -43,6 +43,7 @@ function parseJsonc(text) {
 }
 
 const claudeFolders = new Set([path.join(os.homedir(), '.claude')]);
+const homeDirs = new Set(); // shared homes set in the editors: the copy of the runtime lives in their data folder
 
 // 1. VS Code settings: drop our wrapper line, and collect the accounts' login folders.
 for (const dir of userDirs()) {
@@ -56,7 +57,10 @@ for (const dir of userDirs()) {
   try {
     const settings = parseJsonc(text);
     for (const a of settings['claudeAccounts.accounts'] || []) if (a && a.configDir) claudeFolders.add(a.configDir);
-    if (settings['claudeAccounts.homeDir']) claudeFolders.add(settings['claudeAccounts.homeDir']);
+    if (settings['claudeAccounts.homeDir']) {
+      claudeFolders.add(settings['claudeAccounts.homeDir']);
+      homeDirs.add(settings['claudeAccounts.homeDir']);
+    }
   } catch {
     // unreadable; still try the line edit below
   }
@@ -83,5 +87,24 @@ for (const folder of claudeFolders) {
     }
   } catch {
     // no settings file, or not ours
+  }
+}
+
+// 3. The background auto-start: its scheduled task and the copy of the runtime files it ran from, in the default
+// data folder and in the data folder of every shared home found above. The task goes even when no folder is found.
+// Skipped when CLAUDE_ACCOUNTS_NO_TASK is set (the tests run this file and must not touch the real task).
+if (!process.env.CLAUDE_ACCOUNTS_NO_TASK) {
+  try {
+    const shared = require('./shared');
+    const bgtask = require('./bgtask');
+    const folders = [shared.dataDir(''), ...[...homeDirs].map((h) => shared.dataDir(h))];
+    bgtask.uninstall({ dataDir: folders[0] }).then(
+      () => {
+        for (const f of folders.slice(1)) fs.rmSync(path.join(f, 'agent'), { recursive: true, force: true });
+      },
+      () => {}
+    );
+  } catch {
+    // not Windows, or already gone
   }
 }

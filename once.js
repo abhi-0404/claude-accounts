@@ -21,17 +21,18 @@ const idOf = (configDir) => crypto.createHash('sha256').update(normalizeDir(conf
 
 /**
  * Runs job for one account while no other window runs Claude for it. The locks are in a fixed folder, so
- * editors with different data folders share them. job gets { hold, child }: hold(promise) keeps the lock until
- * the promise ends (Claude is still closing); child(process) keeps it while that process lives, even when
- * this window closes first.
+ * editors with different data folders share them. job gets { hold, child }: hold(promise, limitMs) keeps the lock
+ * until the promise ends (Claude is still closing), for at most limitMs (HOLD_MS; longer for a Claude that may be
+ * renewing the login, see lib.runClaude); child(process) keeps it while that process lives, even when this window
+ * closes first.
  */
 async function exclusive(configDir, owner, job, opts = {}) {
   const lock = await broker.acquire(`claude-${idOf(configDir)}`, { owner, staleMs: STALE_MS, pollMs: 200, maxWaitMs: WAIT_MS, ...opts });
   let until = null;
   try {
     return await job({
-      hold: (p) => {
-        const limit = new Promise((r) => setTimeout(r, HOLD_MS).unref());
+      hold: (p, limitMs = HOLD_MS) => {
+        const limit = new Promise((r) => setTimeout(r, limitMs).unref());
         until = Promise.race([Promise.resolve(p).catch(() => {}), limit]);
       },
       child: (proc) => {

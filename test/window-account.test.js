@@ -8,6 +8,8 @@ const os = require('os');
 const path = require('path');
 const Module = require('module');
 
+process.env.CLAUDE_ACCOUNTS_NO_TASK = '1'; // the extension must never register the real scheduled task from a test
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 function memento(initial = {}) {
@@ -412,6 +414,137 @@ test('every account is refreshed by itself while the panel shows, and not when a
   assert.equal((await run(true, false)).refreshedAllAt, 0);
 });
 
+test('a manual refresh of every account reports its progress and a summary, and Retry failed asks only the failed ones', async (t) => {
+  const { accounts, base, openWindow } = setup(t);
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  let last = {};
+  let onMessage;
+  const seen = [];
+  const disposable = { dispose() {} };
+  w.events.provider.resolveWebviewView({
+    visible: true,
+    webview: { cspSource: '', asWebviewUri: (u) => u, postMessage: async (m) => { const st = m.state || (m.type === 'state' ? m : null); if (st) { last = st; if (st.refreshRun) seen.push(JSON.stringify(st.refreshRun)); } return true; }, onDidReceiveMessage: (f) => { onMessage = f; return disposable; } },
+    onDidChangeVisibility: () => disposable,
+    onDidDispose: () => disposable,
+  });
+  const until = async (ok, ms = 20000) => { for (const end = Date.now() + ms; Date.now() < end && !ok();) await sleep(50); };
+  await until(() => last.groups && last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  assert.equal(last.refreshRun || null, null, 'no run, no marks');
+  await onMessage({ type: 'refreshAll' });
+  await until(() => last.refreshRun && last.refreshRun.finishedAt);
+  const r = last.refreshRun;
+  assert.equal(r.manual, true);
+  assert.equal(r.total, 2);
+  assert.equal(r.done, 2);
+  assert.deepEqual(r.failed.map((f) => f.text), ['Could not start Claude', 'Could not start Claude'], 'the fake Claude is Node, which stops at once');
+  assert.match(r.summary.text, /^0 of 2 refreshed\. (A and B|B and A) failed: could not start Claude$/);
+  assert.equal(r.summary.retry.length, 2);
+  assert.ok(seen.some((j) => JSON.parse(j).current.length > 0), 'a check in progress was shown');
+  assert.ok(last.refreshedAllAt > 0);
+  const failedKeys = r.summary.retry;
+  const live = last.groups.flatMap((g) => g.accounts).map((a) => a.live.reason && a.live.reason.code);
+  assert.deepEqual(live, ['start', 'start']);
+
+  // Retry failed: only the keys sent are asked.
+  const before = last.groups.flatMap((g) => g.accounts).find((a) => a.key === failedKeys[0]).live.checkedAt;
+  last.refreshRun = null;
+  await onMessage({ type: 'refreshAll', keys: [failedKeys[0]] });
+  await until(() => last.refreshRun && last.refreshRun.finishedAt && last.refreshRun.total === 1);
+  assert.equal(last.refreshRun.total, 1, 'one account in the retry run');
+  assert.ok(last.groups.flatMap((g) => g.accounts).find((a) => a.key === failedKeys[0]).live.checkedAt >= before);
+  w.close();
+});
+
+/** One window with its panel; `last` is the newest state, onMessage the panel's message handler. */
+function openPanel(w) {
+  const o = { last: {}, onMessage: null };
+  const disposable = { dispose() {} };
+  w.events.provider.resolveWebviewView({
+    visible: true,
+    webview: { cspSource: '', asWebviewUri: (u) => u, postMessage: async (m) => { const st = m.state || (m.type === 'state' ? m : null); if (st) o.last = st; return true; }, onDidReceiveMessage: (f) => { o.onMessage = f; return disposable; } },
+    onDidChangeVisibility: () => disposable,
+    onDidDispose: () => disposable,
+  });
+  o.until = async (ok, ms = 20000) => { for (const end = Date.now() + ms; Date.now() < end && !ok();) await sleep(50); };
+  o.account = (label) => o.last.groups.flatMap((g) => g.accounts).find((a) => a.label === label);
+  return o;
+}
+
+test('a manual refresh never starts Claude for a login that needs renewing, and says so (idle, not asked)', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  const cred = (expiresAt) => JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt } });
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), cred(Date.now() - 6 * 3600 * 1000)); // idle for hours
+  fs.writeFileSync(path.join(dirs.b, '.credentials.json'), cred(Date.now() + 6 * 3600 * 1000));
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  const p = openPanel(w);
+  await p.until(() => p.last.groups && p.last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  await p.onMessage({ type: 'refreshAll' });
+  await p.until(() => p.last.refreshRun && p.last.refreshRun.finishedAt);
+  const r = p.last.refreshRun;
+  assert.deepEqual(r.notAsked.map((n) => [n.key.endsWith('acc-a'), n.why]), [[true, 'expired']], 'A was not asked');
+  assert.match(r.summary.text, /^0 of 2 refreshed, 1 idle not asked\. B failed: could not start Claude$/);
+  assert.deepEqual(r.summary.retry, [p.account('B').key], 'only B can be retried');
+  assert.ok(!p.account('A').live.checkedAt, 'Claude was never started for A');
+  assert.equal(p.account('A').live.idle, 'expired');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.a, '.credentials.json'), 'utf8')).claudeAiOauth.refreshToken, 'r');
+  // A row's refresh button (single refresh) is guarded the same way.
+  await p.onMessage({ type: 'refreshUsage', key: p.account('A').key });
+  await sleep(300);
+  assert.ok(!p.account('A').live.checkedAt, 'still never asked');
+  // Retry failed on a login that has since gone idle: not asked either.
+  fs.writeFileSync(path.join(dirs.b, '.credentials.json'), cred(Date.now() - 1000));
+  const before = p.last.refreshedAllAt;
+  p.last.refreshRun = null;
+  await sleep(100);
+  await p.onMessage({ type: 'refreshAll', keys: [p.account('B').key] });
+  await p.until(() => p.last.refreshRun && p.last.refreshRun.finishedAt && p.last.refreshRun.total === 1);
+  assert.deepEqual(p.last.refreshRun.notAsked.map((n) => n.why), ['expired']);
+  assert.equal(p.last.refreshedAllAt, before, 'a keyed run is not "every account refreshed"');
+  w.close();
+});
+
+test('Renew login is the one deliberate way to check an idle login, and waits after a wake or with no network', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() - 6 * 3600 * 1000 } }));
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  const lib = require('../lib');
+  const probe = lib.probeOnline;
+  t.after(() => { lib.probeOnline = probe; });
+  const p = openPanel(w);
+  await p.until(() => p.last.groups && p.last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  const A = p.account('A').key;
+  lib.probeOnline = async () => false;
+  await p.onMessage({ type: 'renewLogin', key: A });
+  await p.until(() => p.account('A').live.renewWait);
+  assert.equal(p.account('A').live.renewWait, 'offline');
+  assert.ok(!p.account('A').live.checkedAt, 'no network: Claude not started');
+  lib.probeOnline = async () => true;
+  await p.onMessage({ type: 'renewLogin', key: A });
+  await p.until(() => p.account('A').live.checkedAt);
+  assert.ok(p.account('A').live.checkedAt, 'asked once, on purpose');
+  assert.ok(!p.account('A').live.idle);
+  assert.ok(!p.account('A').live.renewWait);
+  w.close();
+});
+
+test('a Stop is not undone by the next automatic run, and an automatic run waits while a manual one is on show', async (t) => {
+  const { accounts, base, openWindow } = setup(t);
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts, 'claudeAccounts.autoRefresh': true }, globalState: memento() });
+  w.vscode.window.state = { focused: true };
+  const p = openPanel(w);
+  await p.until(() => p.last.groups && p.last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  await p.onMessage({ type: 'refreshAll' });
+  await p.onMessage({ type: 'stopRefresh' }); // before the workers took anything: stops the rest at once
+  await p.until(() => p.last.refreshRun && p.last.refreshRun.finishedAt);
+  assert.equal(p.last.refreshRun.stopped, true);
+  assert.equal(p.last.refreshedAllAt || 0, 0, 'a stopped run is not "every account refreshed"');
+  await p.onMessage({ type: 'activity' }); // looking at the panel asks the automatic refresh
+  await sleep(1200);
+  assert.ok(p.last.refreshRun && p.last.refreshRun.manual, 'the stopped run is still on show, no automatic run replaced it');
+  assert.equal(p.last.refreshedAllAt || 0, 0);
+  w.close();
+});
+
 test('automatic checks skip a login whose token ran out and check a fresh one (the sign-outs of 2 and 3 Dec)', async (t) => {
   const { dirs, accounts, base, openWindow } = setup(t);
   const cred = (expiresAt) => JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt } });
@@ -520,5 +653,111 @@ test('clicking "In use" moves a chat tab that still runs on another account, and
   await sleep(500);
   assert.deepEqual(closed, []);
   assert.deepEqual(warnings, []);
+  w.close();
+});
+
+test('the sign-in check never runs `claude auth status` for a login whose token ran out: that command renews it (Sam, 22 Dec)', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  const cred = (expiresAt) => JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt } });
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), cred(Date.now() - 6 * 3600 * 1000)); // idle for hours
+  fs.writeFileSync(path.join(dirs.b, '.credentials.json'), cred(Date.now() + 6 * 3600 * 1000));
+  // extension.js and lib.js take execFile when they load, which openWindow does again
+  const cp = require('child_process');
+  const real = cp.execFile;
+  const asked = [];
+  cp.execFile = function (file, args, opts, ...rest) {
+    if (Array.isArray(args) && args[0] === 'auth' && args[1] === 'status') asked.push((opts && opts.env && opts.env.CLAUDE_CONFIG_DIR) || '');
+    return real.call(this, file, args, opts, ...rest);
+  };
+  t.after(() => {
+    cp.execFile = real;
+  });
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  for (const end = Date.now() + 10000; Date.now() < end && !asked.includes(dirs.b);) await new Promise((r) => setTimeout(r, 100));
+  await new Promise((r) => setTimeout(r, 500));
+  w.close();
+  assert.ok(asked.includes(dirs.b), 'the fresh login is asked as before');
+  assert.ok(!asked.includes(dirs.a), 'Claude is never started for the idle login');
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.a, '.credentials.json'), 'utf8')).claudeAiOauth.refreshToken, 'r', 'A keeps its login');
+});
+
+test('Renew login pressed while a check runs is not dropped: it runs right after that check', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() - 6 * 3600 * 1000 } }));
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  const lib = require('../lib');
+  const probe = lib.probeOnline;
+  t.after(() => { lib.probeOnline = probe; });
+  lib.probeOnline = async () => true;
+  const p = openPanel(w);
+  await p.until(() => p.last.groups && p.last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  const A = p.account('A').key;
+  const first = p.onMessage({ type: 'refreshUsage', key: A }); // in flight when Renew login is pressed
+  await p.onMessage({ type: 'renewLogin', key: A });
+  await first;
+  await p.until(() => p.account('A').live.checkedAt);
+  assert.ok(p.account('A').live.checkedAt, 'the renewal ran once the check had ended');
+  w.close();
+});
+
+test('a window opened right after the PC woke holds a renewal back: the background runner beat is old', async (t) => {
+  const { root, dirs, accounts, base, openWindow } = setup(t);
+  const data = path.join(root, 'home', '.claude-accounts', '.data');
+  fs.mkdirSync(data, { recursive: true });
+  fs.writeFileSync(path.join(data, 'agent-beat'), String(Date.now() - 20 * 60 * 1000)); // the runner last ran 20 minutes ago
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() - 6 * 3600 * 1000 } }));
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  const lib = require('../lib');
+  const probe = lib.probeOnline;
+  t.after(() => { lib.probeOnline = probe; });
+  lib.probeOnline = async () => true;
+  const p = openPanel(w);
+  await p.until(() => p.last.groups && p.last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  await p.onMessage({ type: 'renewLogin', key: p.account('A').key });
+  await p.until(() => p.account('A').live.renewWait);
+  assert.equal(p.account('A').live.renewWait, 'waking');
+  assert.ok(!p.account('A').live.checkedAt, 'Claude was not started');
+  w.close();
+});
+
+test('a click checks a login only with more than 7 minutes left, for the time Claude takes to start', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  fs.writeFileSync(path.join(dirs.a, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() + 6 * 60 * 1000 } }));
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts }, globalState: memento() });
+  const p = openPanel(w);
+  await p.until(() => p.last.groups && p.last.groups.every((g) => g.accounts.every((a) => a.status === 'signedIn')));
+  await p.onMessage({ type: 'refreshUsage', key: p.account('A').key });
+  await p.until(() => p.account('A').live.idle);
+  assert.equal(p.account('A').live.idle, 'expired', '6 minutes left: not asked');
+  assert.ok(!p.account('A').live.checkedAt, 'Claude was not started');
+  w.close();
+});
+
+test('sharing connectors by hand to a login that needs renewing waits after a wake or offline, and says to try again', async (t) => {
+  const { dirs, accounts, base, openWindow } = setup(t);
+  fs.writeFileSync(path.join(dirs.a, '.claude.json'), JSON.stringify({ oauthAccount: { emailAddress: 'a@example.com' }, mcpServers: { demo: { type: 'stdio', command: 'demo-server' } } }));
+  fs.writeFileSync(path.join(dirs.b, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt: Date.now() - 6 * 3600 * 1000 } }));
+  const cp = require('child_process');
+  const real = cp.execFile;
+  const started = [];
+  cp.execFile = function (file, args, ...rest) {
+    if (Array.isArray(args) && args[0] === 'mcp') started.push(args.join(' '));
+    return real.call(this, file, args, ...rest);
+  };
+  t.after(() => {
+    cp.execFile = real;
+  });
+  const w = openWindow({ settings: { ...base, 'claudeAccounts.accounts': accounts, 'claudeAccounts.shareConnectors': false }, globalState: memento() });
+  const warnings = [];
+  w.vscode.window.showWarningMessage = async (m) => warnings.push(m);
+  const lib = require('../lib');
+  const probe = lib.probeOnline;
+  t.after(() => { lib.probeOnline = probe; });
+  lib.probeOnline = async () => false;
+  await sleep(300);
+  await w.events.commands.get('claudeAccounts.shareConnectors')();
+  assert.deepEqual(started, [], 'Claude was not started for B');
+  assert.ok(warnings.some((m) => /Could not share demo: not started: the login needs renewing and Claude's sign-in server did not answer\. Try again in a few minutes/.test(m)), warnings.join('\n'));
+  assert.equal(JSON.parse(fs.readFileSync(path.join(dirs.b, '.credentials.json'), 'utf8')).claudeAiOauth.refreshToken, 'r');
   w.close();
 });

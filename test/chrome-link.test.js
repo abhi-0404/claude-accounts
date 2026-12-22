@@ -243,3 +243,118 @@ test('connect and open in one go, in the right browser', async () => {
   assert.match(out, /CONNECTED: Naitik to "Kaya Work"/);
   assert.match(out, /OPENED: https:\/\/mail\.google\.com in "Kaya Work"/);
 });
+
+// ---------- the owner's login is never renewed by a bridge in the background ----------
+
+/** A login folder whose access token runs out at expiresAt (fake tokens: nothing here is a real login). */
+function login(dir, expiresAt) {
+  fs.mkdirSync(dir, { recursive: true });
+  fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt } }));
+}
+const spawnsIn = (file) => (fs.existsSync(file) ? fs.readFileSync(file, 'utf8').trim().split('\n').filter(Boolean) : []);
+function countSpawns(t, cf) {
+  const was = process.env.FAKE_SPAWNS;
+  process.env.FAKE_SPAWNS = path.join(cf.home, 'spawns');
+  t.after(() => (was === undefined ? delete process.env.FAKE_SPAWNS : (process.env.FAKE_SPAWNS = was)));
+  return () => spawnsIn(process.env.FAKE_SPAWNS);
+}
+
+test('the login check reads only the expiry: idle once run out, soon within 10 minutes, empty without tokens, unknown without a file', () => {
+  const cf = conf();
+  const now = Date.now();
+  const dir = path.join(cf.home, 'kaya');
+  assert.equal(c.ownerIdle(dir, now), '', 'no file: unknown, a bridge may start as before');
+  login(dir, now + 9 * 60000);
+  assert.equal(c.ownerIdle(dir, now), 'soon');
+  login(dir, now - 60000);
+  assert.equal(c.ownerIdle(dir, now), 'idle');
+  login(dir, now + 11 * 60000);
+  assert.equal(c.ownerIdle(dir, now), '');
+  fs.writeFileSync(path.join(dir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: '', refreshToken: '', expiresAt: 0 } }));
+  assert.equal(c.ownerIdle(dir, now), 'empty');
+  fs.writeFileSync(path.join(dir, '.credentials.json'), '{"claudeAiOauth": {');
+  assert.equal(c.ownerIdle(dir, now), 'busy');
+});
+
+test('no bridge starts for an idle login: the call says how to renew it, and nothing is spawned', async (t) => {
+  const cf = conf();
+  const spawns = countSpawns(t, cf);
+  await run(cf, 'Naitik to Kaya Work');
+  const before = spawns().length;
+  login(path.join(cf.home, 'kaya'), Date.now() - 60000);
+  const b = c.openBridge(path.join(cf.home, 'kaya'), undefined, 'Kaya');
+  await assert.rejects(b.ready, /login of Kaya is idle.*Open a chat on Kaya, or use Renew login/);
+  b.close();
+  const s = server(cf, 'naitik');
+  t.after(s.stop);
+  const r = await s.call('navigate', {});
+  assert.equal(r.isError, true);
+  assert.match(r.content[0].text, /login of Kaya is idle/);
+  assert.equal(spawns().length, before, 'no bridge was started for the idle login');
+  const found = await c.allBrowsers(cf.accounts);
+  assert.ok(found.problems.some((p) => /^Kaya: the login of Kaya is idle/.test(p)));
+  assert.deepEqual(spawns().slice(before).sort(), ['abhi', 'naitik'], 'the other accounts are still asked');
+});
+
+test('a chat starting gets the tool list from the file: no bridge, even when the owner login is idle', async (t) => {
+  const cf = conf();
+  const spawns = countSpawns(t, cf);
+  await run(cf, 'Naitik to Kaya Work');
+  const first = server(cf, 'naitik');
+  t.after(first.stop);
+  assert.deepEqual((await first.ask('tools/list')).tools.map((x) => x.name), ['browser_links', 'navigate', 'browser_batch']);
+  assert.ok(c.readTools(cf.home).length, 'the list is kept');
+  const before = spawns().length;
+  login(path.join(cf.home, 'kaya'), Date.now() - 60000);
+  const second = server(cf, 'naitik');
+  t.after(second.stop);
+  assert.deepEqual((await second.ask('tools/list')).tools.map((x) => x.name), ['browser_links', 'navigate', 'browser_batch']);
+  assert.equal(spawns().length, before, 'tools/list started no bridge');
+});
+
+test('a closed bridge waits for the answer in progress before its input ends', async () => {
+  const b = c.openBridge(path.join(os.tmpdir(), 'kaya'), undefined, 'Kaya');
+  await b.ready;
+  const slow = b.request('tools/call', { name: 'slow_call', arguments: {} });
+  b.close();
+  assert.equal((await slow).content[0].text, 'slow done', 'the call was not cut short');
+  await assert.rejects(b.request('tools/call', { name: 'navigate', arguments: {} }), /closed/);
+});
+
+test('a bridge is not killed when the process that started it ends: it finishes by itself', async (t) => {
+  const done = path.join(os.tmpdir(), `ca-finish-${process.pid}-${Date.now()}`);
+  t.after(() => fs.rmSync(done, { force: true }));
+  const script = `const c = require(${JSON.stringify(path.join(__dirname, '..', 'chrome-link.js'))}); c.openBridge(${JSON.stringify(path.join(os.tmpdir(), 'kaya'))}).ready.then(() => process.exit(0), () => process.exit(1));`;
+  require('child_process').execFileSync(process.execPath, ['-e', script], { env: { ...process.env, FAKE_FINISH: done }, windowsHide: true, timeout: 20000 });
+  const end = Date.now() + 8000;
+  while (!fs.existsSync(done) && Date.now() < end) await new Promise((r) => setTimeout(r, 100));
+  assert.ok(fs.existsSync(done), 'the bridge outlived its parent and ended by itself');
+});
+
+test('the message fits the case: run out or running out soon, and whether this chat renews it itself', async (t) => {
+  assert.match(c.idleText('Kaya', 'idle'), /is idle \(its access token ran out\).*Open a chat on Kaya, or use Renew login/);
+  assert.match(c.idleText('Kaya', 'soon'), /runs out within 10 minutes, and Claude renews it shortly.*Try again in a few minutes/);
+  assert.doesNotMatch(c.idleText('Kaya', 'soon'), /ran out/);
+  assert.match(c.idleText('Kaya', 'soon', true), /this chat's own account, runs out within 10 minutes, and this chat renews it soon by itself/);
+  assert.match(c.idleText('Kaya', 'idle', true), /this chat renews it soon by itself/);
+  assert.doesNotMatch(c.idleText('Kaya', 'idle', true), /Open a chat on/);
+  assert.match(c.idleText('Kaya', 'empty'), /signed out.*Sign Kaya in again/);
+  assert.match(c.idleText('Kaya', 'busy'), /being updated right now/);
+  // In a chat on the owner's own account the bridge says the chat renews it.
+  const cf = conf();
+  await run(cf, 'Kaya to Kaya Work');
+  login(path.join(cf.home, 'kaya'), Date.now() + 3 * 60000);
+  const s = server(cf, 'kaya');
+  t.after(s.stop);
+  assert.match((await s.call('navigate', {})).content[0].text, /this chat's own account, runs out within 10 minutes/);
+});
+
+test('a kept tool list with broken entries is cleaned, and one with none left counts as no list', () => {
+  const cf = conf();
+  const file = path.join(path.dirname(c.linksFile(cf.home)), 'chrome-tools.json');
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify({ tools: [{ name: 'navigate', inputSchema: {} }, null, 'x', { name: 7 }, { description: 'no name' }] }));
+  assert.deepEqual(c.readTools(cf.home).map((x) => x.name), ['navigate']);
+  fs.writeFileSync(file, JSON.stringify({ tools: [null, { name: '' }] }));
+  assert.equal(c.readTools(cf.home), null);
+});

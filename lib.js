@@ -1,5 +1,6 @@
 // Pure helpers (no VS Code API) so they can be tested with plain Node.
 const { execFile } = require('child_process');
+const crypto = require('crypto');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
@@ -73,8 +74,10 @@ function statusFromFiles(dir) {
 
 /**
  * When a login's access token runs out, and whether it still holds tokens, from its credentials file.
- * Only these two facts leave this function: the tokens themselves are never kept, returned or logged.
+ * Only these facts leave this function: the tokens themselves are never kept, returned or logged.
  * Returns { expiresAt (ms, 0 when not recorded), hasTokens } or null when there is no file or it cannot be read.
+ * Also, when Claude recorded them: endsAt, when the login ends for good (refreshTokenExpiresAt: fixed at sign-in,
+ * no renewal moves it), and ended, why Claude emptied it ('time_limit' when it reached that end).
  */
 function loginState(dir) {
   const home = dir || path.join(os.homedir(), '.claude');
@@ -92,11 +95,19 @@ function loginState(dir) {
   }
   const o = j && j.claudeAiOauth;
   if (!o || typeof o !== 'object') return null; // holds other logins only (MCP servers): unknown
-  return { expiresAt: Number(o.expiresAt) || 0, hasTokens: Boolean(o.accessToken && o.refreshToken) };
+  const state = { expiresAt: Number(o.expiresAt) || 0, hasTokens: Boolean(o.accessToken && o.refreshToken) };
+  if (Number(o.refreshTokenExpiresAt) > 0) state.endsAt = Number(o.refreshTokenExpiresAt);
+  if (typeof o.loginEnded === 'string' && o.loginEnded) state.ended = o.loginEnded.slice(0, 40);
+  return state;
 }
 
 // Claude renews a token this close to running out as soon as it starts, so treat it as run out already.
 const RENEW_MARGIN_MS = 5 * 60 * 1000;
+// Work nobody asked for (sign-in checks, automatic usage checks, connector sharing) keeps 5 more minutes away: a
+// check that waits for a lock or starts slowly must not reach Claude's renewal window while it runs.
+const BACKGROUND_MARGIN_MS = RENEW_MARGIN_MS + 5 * 60 * 1000;
+// A check the user asked for keeps 2 minutes more than Claude's own 5, for the time Claude takes to start.
+const MANUAL_MARGIN_MS = RENEW_MARGIN_MS + 2 * 60 * 1000;
 
 /**
  * Why an automatic usage check must not start Claude for this login, or '' when it may.
@@ -106,13 +117,239 @@ const RENEW_MARGIN_MS = 5 * 60 * 1000;
  * 'empty': the login holds no tokens (already signed out): there is nothing to check.
  * 'busy': the file cannot be parsed, most likely because Claude is rewriting it (a renewal): skip this turn.
  * Unknown state (no file, no claudeAiOauth block, no expiry recorded) does not block: the check behaves as before.
+ * margin: how close to running out counts as run out (BACKGROUND_MARGIN_MS for work nobody asked for).
  */
-function autoCheckBlock(state, now = Date.now()) {
+function autoCheckBlock(state, now = Date.now(), margin = RENEW_MARGIN_MS) {
   if (!state) return '';
   if (state.unreadable) return 'busy';
   if (!state.hasTokens) return 'empty';
-  if (state.expiresAt && state.expiresAt <= now + RENEW_MARGIN_MS) return 'expired';
+  if (state.expiresAt && state.expiresAt <= now + margin) return 'expired';
   return '';
+}
+
+// After a wake, Wi-Fi and the VPN (Tailscale) reconnect: requests sent then can reach the server and lose the answer.
+const WAKE_SETTLE_MS = 3 * 60 * 1000;
+// The background runner (agent.js) beats every 5 minutes while the PC is on: a longer gap means it slept or was off.
+const RUNNER_WAKE_GAP_MS = 7 * 60 * 1000;
+const ENDING_SOON_MS = 5 * 24 * 60 * 60 * 1000;
+
+/**
+ * Wake detection from a heartbeat. prev: { beatAt, wokeAt } or null. A gap of more than gapMs since the last
+ * beat means the PC slept (or was off): wokeAt becomes now. Returns the new { beatAt, wokeAt }.
+ */
+function beat(prev, now = Date.now(), gapMs = WAKE_SETTLE_MS) {
+  const wokeAt = prev && prev.beatAt && now - prev.beatAt > gapMs ? now : (prev && prev.wokeAt) || 0;
+  return { beatAt: now, wokeAt };
+}
+
+/**
+ * Whether background work may start Claude right now for a login that needs renewing (autoCheckBlock 'expired'):
+ * '' when it may, 'waking' less than WAKE_SETTLE_MS after a wake, 'offline' when Claude's sign-in server does
+ * not answer. A renewal whose answer is lost (sleep, a reconnecting network, a stopped process) has used up the
+ * single-use renewal key without saving the new one: the next renewal is refused and Claude empties the login.
+ */
+function renewalBlock({ now = Date.now(), wokeAt = 0, online = true } = {}) {
+  if (wokeAt && now - wokeAt < WAKE_SETTLE_MS) return 'waking';
+  if (!online) return 'offline';
+  return '';
+}
+
+/** True when a login has reached its fixed end (Claude marked it, or its end date has passed): only a sign-in helps. */
+function loginEnded(state, now = Date.now()) {
+  return Boolean(state && (state.ended === 'time_limit' || (state.endsAt && state.endsAt <= now)));
+}
+
+/** Whole days (rounded up, at least 1) until a login ends for good, when that is within 5 days; null otherwise, also once it has ended (see loginEnded). */
+function loginEndsSoon(state, now = Date.now()) {
+  if (!state || !state.hasTokens || !state.endsAt || loginEnded(state, now)) return null;
+  const left = state.endsAt - now;
+  if (left > ENDING_SOON_MS) return null;
+  return Math.max(1, Math.ceil(left / 86400000));
+}
+
+/** The proxy Claude would use for url (HTTPS_PROXY or HTTP_PROXY, unless NO_PROXY names the host), or null. */
+function proxyFor(url, env = process.env) {
+  const p = env.HTTPS_PROXY || env.https_proxy || env.HTTP_PROXY || env.http_proxy || '';
+  if (!p) return null;
+  const host = new URL(url).hostname.toLowerCase();
+  const skip = String(env.NO_PROXY || env.no_proxy || '')
+    .split(',')
+    .map((x) => x.trim().toLowerCase().replace(/^\*?\./, ''))
+    .some((h) => h === '*' || (h && (host === h || host.endsWith(`.${h}`))));
+  if (skip) return null;
+  try {
+    return new URL(/^[a-z][a-z0-9+.-]*:\/\//i.test(p) ? p : `http://${p}`);
+  } catch {
+    return { unknown: true };
+  }
+}
+
+/**
+ * True when Claude's sign-in server answers at all (any HTTP status) within timeoutMs. Sends no account data.
+ * With a proxy set (Claude would use it), asks the proxy for a tunnel instead: any answer but a 5xx (it could not
+ * reach the server) is online. A proxy this cannot ask (https:// or unreadable) counts as online: unknown, so it
+ * does not block anything.
+ */
+function probeOnline(url = 'https://platform.claude.com/', timeoutMs = 5000, env = process.env) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = (v) => {
+      if (!done) {
+        done = true;
+        resolve(v);
+      }
+    };
+    try {
+      const proxy = proxyFor(url, env);
+      if (proxy && (proxy.unknown || proxy.protocol !== 'http:')) return finish(true);
+      const target = new URL(url);
+      const req = proxy
+        ? require('http').request({ host: proxy.hostname, port: proxy.port || 80, method: 'CONNECT', path: `${target.hostname}:${target.port || 443}`, timeout: timeoutMs })
+        : require('https').request(url, { method: 'HEAD', timeout: timeoutMs }, (res) => {
+            res.resume();
+            finish(true);
+          });
+      if (proxy) {
+        req.on('connect', (res, socket) => {
+          socket.destroy();
+          finish(res.statusCode < 500);
+        });
+        req.on('response', (res) => {
+          res.resume();
+          finish(res.statusCode < 500);
+        });
+      }
+      req.on('timeout', () => {
+        req.destroy();
+        finish(false);
+      });
+      req.on('error', () => finish(false));
+      req.end();
+    } catch {
+      finish(false);
+    }
+    return undefined;
+  });
+}
+
+// A Claude process being ended may be renewing the login, and a renewal cut off halfway uses up the single-use renewal
+// key (the next one is refused and the login emptied). So its input is ended first (it then ends by itself), and only
+// one still running after graceMs is stopped.
+const END_GRACE_MS = 15 * 1000;
+function endGently(proc, graceMs = END_GRACE_MS) {
+  if (!proc) return;
+  try {
+    proc.stdin.end();
+  } catch {
+    // already closed
+  }
+  if (proc.exitCode != null || proc.signalCode != null) return;
+  const timer = setTimeout(() => {
+    if (proc.exitCode != null || proc.signalCode != null) return;
+    try {
+      proc.kill();
+    } catch {
+      // already gone
+    }
+  }, graceMs);
+  if (timer.unref) timer.unref();
+  if (proc.once) proc.once('exit', () => clearTimeout(timer));
+}
+
+// A Claude run that may renew the login (its access token ran out, see autoCheckBlock) waits this long, and is never
+// killed: a renewal cut off halfway uses up the single-use renewal key, the next one is refused and the login emptied.
+const PATIENT_MS = 4 * 60 * 1000;
+// No renewal takes this long: a patient run still going then is stuck, and is stopped.
+const PATIENT_CEILING_MS = 25 * 60 * 1000;
+
+/** Where the pid of an account's patient run is kept (one small file per account in the data folder). */
+function patientFile(dataDir, configDir) {
+  const id = crypto.createHash('sha256').update(normalizeDir(configDir || 'default')).digest('hex').slice(0, 16);
+  return path.join(dataDir, 'patient', `${id}.json`);
+}
+
+function pidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (e) {
+    return e.code === 'EPERM';
+  }
+}
+
+/**
+ * True while the patient run recorded in file (started by any window or the background runner) still runs, so a
+ * second one for that account is not started. A record older than the ceiling is not trusted (its pid may be reused).
+ */
+function patientRunning(file, now = Date.now()) {
+  let r;
+  try {
+    r = JSON.parse(fs.readFileSync(file, 'utf8'));
+  } catch {
+    return false;
+  }
+  if (!r || r.host !== os.hostname() || !(now - Number(r.at) < PATIENT_CEILING_MS + 60 * 1000)) return false;
+  return pidAlive(r.pid);
+}
+
+/**
+ * execFile for a Claude command; done(error, stdout, stderr) is called once. Not patient: killed after timeoutMs, as
+ * execFile does. Patient: started detached, so neither a timeout nor this process ending stops it; after waitMs,
+ * done gets an error with patient: true and Claude's input is closed, but it runs on and ends by itself (it is
+ * stopped only after ceilingMs, as stuck). pidFile (see patientFile): its pid is kept there while it runs.
+ * The returned process has exited: a promise that resolves once Claude has really ended (for a lock's hold).
+ */
+function runClaude(cmd, args, { env, cwd, timeoutMs = 90000, patient = false, waitMs = PATIENT_MS, ceilingMs = PATIENT_CEILING_MS, pidFile = '' } = {}, done = () => {}) {
+  let answered = false;
+  let timer = null;
+  const answer = (...a) => {
+    if (answered) return;
+    answered = true;
+    clearTimeout(timer);
+    done(...a);
+  };
+  const proc = execFile(cmd, args, { env, cwd, windowsHide: true, ...(patient ? { detached: true } : { timeout: timeoutMs }) }, answer);
+  proc.exited = new Promise((resolve) => {
+    proc.once('close', () => resolve());
+    proc.once('error', () => resolve());
+  });
+  if (patient) {
+    timer = setTimeout(() => {
+      try {
+        proc.stdin.end();
+      } catch {
+        // already closed
+      }
+      answer(Object.assign(new Error(`Claude did not answer in ${Math.round(waitMs / 60000)} minutes; it was left to finish by itself (it may be renewing the login)`), { code: 'ETIMEDOUT', patient: true }), '', '');
+    }, waitMs);
+    const ceiling = setTimeout(() => {
+      if (proc.exitCode != null || proc.signalCode != null) return;
+      try {
+        proc.kill();
+      } catch {
+        // already gone
+      }
+    }, ceilingMs);
+    if (ceiling.unref) ceiling.unref();
+    proc.exited.then(() => clearTimeout(ceiling));
+    if (pidFile && proc.pid) {
+      try {
+        fs.mkdirSync(path.dirname(pidFile), { recursive: true });
+        fs.writeFileSync(pidFile, JSON.stringify({ pid: proc.pid, host: os.hostname(), at: Date.now() }));
+      } catch {
+        // only a help: the account's lock still keeps most second runs away
+      }
+      proc.exited.then(() => {
+        try {
+          if (JSON.parse(fs.readFileSync(pidFile, 'utf8')).pid === proc.pid) fs.rmSync(pidFile, { force: true });
+        } catch {
+          // gone already
+        }
+      });
+    }
+  }
+  return proc;
 }
 
 // At most two sign-in checks run at once: six together made each one take 30 seconds on a busy computer.
@@ -136,26 +373,30 @@ function limited(task) {
 /**
  * Asks the Claude CLI which account a config folder is signed in to. A slow or failing answer falls back to
  * the recorded details (statusFromFiles); "not found" is only reported when the command itself does not exist.
+ * `claude auth status` renews a login close to running out, so the login is looked at again right before Claude
+ * starts (waiting for a free slot may have taken minutes): within margin Claude is not started, and the answer
+ * comes from the files with blocked: 'expired'. (An emptied or unreadable login cannot be renewed: asked as before.)
  */
-function readStatus(dir, claudePath = 'claude', timeoutMs = 60000, onChild = () => {}) {
+function readStatus(dir, claudePath = 'claude', timeoutMs = 60000, onChild = () => {}, margin = BACKGROUND_MARGIN_MS) {
   const env = { ...process.env };
   delete env[ENV_KEY];
   if (dir) env[ENV_KEY] = dir;
-  return limited(
-    () =>
-      new Promise((resolve) => {
-        const child = execFile(claudePath, ['auth', 'status'], { env, timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
-          const parsed = parseStatus(String(stdout || ''));
-          if (parsed) return resolve(parsed);
-          if (err && err.code !== 'ENOENT') {
-            const fallback = statusFromFiles(dir);
-            if (fallback) return resolve(fallback);
-          }
-          resolve({ loggedIn: false, email: '', orgName: '', plan: '', error: err ? err.message : 'no status output' });
-        });
-        onChild(child);
-      })
-  );
+  return limited(() => {
+    const blocked = autoCheckBlock(loginState(dir), Date.now(), margin) === 'expired' ? 'expired' : '';
+    if (blocked) return Promise.resolve({ ...(statusFromFiles(dir) || { loggedIn: false, email: '', orgName: '', plan: '' }), fromFiles: true, blocked });
+    return new Promise((resolve) => {
+      const child = execFile(claudePath, ['auth', 'status'], { env, timeout: timeoutMs, windowsHide: true }, (err, stdout) => {
+        const parsed = parseStatus(String(stdout || ''));
+        if (parsed) return resolve(parsed);
+        if (err && err.code !== 'ENOENT') {
+          const fallback = statusFromFiles(dir);
+          if (fallback) return resolve(fallback);
+        }
+        resolve({ loggedIn: false, email: '', orgName: '', plan: '', error: err ? err.message : 'no status output' });
+      });
+      onChild(child);
+    });
+  });
 }
 
 /** One-line summary shown next to an account, e.g. "abhishek@x.com · Team". */
@@ -739,10 +980,19 @@ function bar(percent, width = 10) {
   return '█'.repeat(filled) + '░'.repeat(width - filled);
 }
 
+/** Whole minutes until d when it is less than an hour away (rounded up, so never 0), else null. */
+function minsUntil(d, now = new Date()) {
+  const ms = d - now;
+  if (!Number.isFinite(ms) || ms <= 0 || ms >= 36e5) return null;
+  return Math.min(59, Math.ceil(ms / 6e4));
+}
+
 function fmtReset(iso, now = new Date()) {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
+  const mins = minsUntil(d, now);
+  if (mins != null) return `resets in ${mins} min`;
   const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   const sameDay = d.toDateString() === now.toDateString();
   return sameDay ? `resets ${time}` : `resets ${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
@@ -770,11 +1020,13 @@ function fmtAgoShort(ms, now = Date.now()) {
   return days < 14 ? `${days}d` : `${Math.floor(days / 7)}w`;
 }
 
-/** Compact reset time: "5:59 PM" today, "Fri 9:29 AM" later in the week, "Nov 20" further out. */
+/** Compact reset time: "in 42 min" under an hour, "5:59 PM" today, "Fri 9:29 AM" later in the week, "Nov 20" further out. */
 function fmtResetShort(iso, now = new Date()) {
   if (!iso) return '';
   const d = new Date(iso);
   if (Number.isNaN(d.getTime())) return '';
+  const mins = minsUntil(d, now);
+  if (mins != null) return `in ${mins} min`;
   const time = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
   if (d.toDateString() === now.toDateString()) return time;
   if (d - now < 6 * 24 * 3600 * 1000) return `${d.toLocaleDateString([], { weekday: 'short' })} ${time}`;
@@ -811,6 +1063,23 @@ module.exports = {
   loginState,
   autoCheckBlock,
   RENEW_MARGIN_MS,
+  BACKGROUND_MARGIN_MS,
+  MANUAL_MARGIN_MS,
+  PATIENT_MS,
+  PATIENT_CEILING_MS,
+  patientFile,
+  patientRunning,
+  runClaude,
+  END_GRACE_MS,
+  endGently,
+  loginEnded,
+  proxyFor,
+  WAKE_SETTLE_MS,
+  RUNNER_WAKE_GAP_MS,
+  beat,
+  renewalBlock,
+  loginEndsSoon,
+  probeOnline,
   limited,
   describe,
   claudeJsonPath,

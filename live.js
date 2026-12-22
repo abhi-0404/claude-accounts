@@ -9,11 +9,20 @@ const ARGS = ['-p', '--input-format', 'stream-json', '--output-format', 'stream-
 const START_TIMEOUT_MS = 30000;
 const REQUEST_TIMEOUT_MS = 15000;
 const CLOSE_GRACE_MS = 15000; // it may be renewing the login: stopping it halfway can lose the new login
+// An explicit "Renew login" starts Claude for a login whose access token ran out: Claude renews it first thing, and
+// a renewal cut off halfway uses up the single-use renewal key (the next one is refused and the login is emptied).
+// So that run waits for as long as a slow network needs, never kills Claude within that time, and starts it detached:
+// a window that closes meanwhile does not stop it either.
+const { PATIENT_MS } = lib;
 
 class UsageClient {
-  constructor(configDir, claudePath = 'claude') {
+  constructor(configDir, claudePath = 'claude', { patient = false } = {}) {
     this.configDir = configDir || '';
     this.claudePath = claudePath;
+    this.startMs = patient ? PATIENT_MS : START_TIMEOUT_MS;
+    this.requestMs = patient ? PATIENT_MS : REQUEST_TIMEOUT_MS;
+    this.graceMs = patient ? PATIENT_MS : CLOSE_GRACE_MS;
+    this.patient = patient;
     this.child = null;
     this.proc = null; // the process itself, also after its pipe broke
     this.ready = null;
@@ -28,7 +37,7 @@ class UsageClient {
     const env = { ...process.env };
     delete env[lib.ENV_KEY];
     if (this.configDir) env[lib.ENV_KEY] = this.configDir;
-    const child = spawn(this.claudePath, ARGS, { env, cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(this.claudePath, ARGS, { env, cwd: os.tmpdir(), windowsHide: true, detached: this.patient, stdio: ['pipe', 'pipe', 'ignore'] });
     this.child = child;
     this.proc = child;
     let buf = '';
@@ -52,7 +61,7 @@ class UsageClient {
     child.on('error', (e) => fail(`could not start Claude (${e.message})`));
     child.on('exit', () => fail('Claude stopped'));
     child.stdin.on('error', () => fail('Claude stopped'));
-    this.ready = this.send({ subtype: 'initialize' }, START_TIMEOUT_MS).then(() => undefined);
+    this.ready = this.send({ subtype: 'initialize' }, this.startMs).then(() => undefined);
     this.ready.catch(() => this.dispose());
     return this.ready;
   }
@@ -73,7 +82,7 @@ class UsageClient {
     else p.reject(new Error(msg.response.error || 'request failed'));
   }
 
-  send(request, timeoutMs = REQUEST_TIMEOUT_MS) {
+  send(request, timeoutMs = this.requestMs) {
     if (!this.child) return Promise.reject(new Error('Claude is not running'));
     const id = `ca${++this.nextId}`;
     return new Promise((resolve, reject) => {
@@ -113,7 +122,7 @@ class UsageClient {
     if (!child) return;
     this.closed = new Promise((resolve) => {
       if (child.exitCode !== null || child.signalCode !== null || !child.pid) return resolve();
-      const timer = setTimeout(() => child.kill(), CLOSE_GRACE_MS);
+      const timer = setTimeout(() => child.kill(), this.graceMs);
       child.once('exit', () => {
         clearTimeout(timer);
         resolve();
@@ -137,15 +146,15 @@ function planFromLive(answer, now = Date.now()) {
  * One check: start Claude, ask, stop it. A long-running process keeps answering from memory,
  * so every check starts a new one and gets what Claude knows right now.
  */
-async function fetchUsageOnce(configDir, claudePath, { hold = () => {}, child = () => {} } = {}) {
-  const client = new UsageClient(configDir, claudePath);
+async function fetchUsageOnce(configDir, claudePath, { hold = () => {}, child = () => {}, patient = false } = {}) {
+  const client = new UsageClient(configDir, claudePath, { patient });
   try {
     const answer = client.getUsage();
     child(client.proc);
     return await answer;
   } finally {
     client.dispose();
-    hold(client.closed);
+    hold(client.closed, client.graceMs + 5000); // the account's lock stays until Claude has really ended
   }
 }
 

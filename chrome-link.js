@@ -81,24 +81,90 @@ function pickBrowsers(browsers, typed) {
 
 // ---------- the bridge to one account's Chrome ----------
 
-const bridges = new Set();
+// A bridge renews its owner's login when the login's access token runs out within 5 minutes, and a renewal cut
+// short (a killed bridge, a sleeping PC) spends the single-use renewal key: the next renewal is refused and Claude
+// signs the account out. So no bridge starts for an idle login (its token ran out or runs out within this margin);
+// the user renews it by opening a chat on that account. The same rule as lib.autoCheckBlock, repeated here because
+// this file runs from a copy (see installChromeCommand in extension.js) that does not have lib.js.
+const OWNER_MARGIN_MS = 10 * 60 * 1000;
+const CLOSE_GRACE_MS = 60 * 1000; // a bridge ends by itself when its input ends; it is killed only when stuck this long
 
-/** Starts Claude's bridge with an account's login. request(method, params, {signal, timeoutMs}) -> result. */
-function openBridge(ownerDir, onExit = () => {}) {
+/**
+ * Why a bridge must not start with this login folder: 'idle' (the access token ran out), 'soon' (it runs out within
+ * OWNER_MARGIN_MS), 'empty' (signed out), 'busy' (the file is being rewritten), or '' when it may. Reads only the
+ * expiry and whether tokens exist; the tokens are never kept or shown.
+ */
+function ownerIdle(dir, now = Date.now()) {
+  let j;
+  try {
+    j = JSON.parse(fs.readFileSync(path.join(dir || path.join(os.homedir(), '.claude'), '.credentials.json'), 'utf8'));
+  } catch (e) {
+    return e.code === 'ENOENT' ? '' : 'busy'; // no file: unknown, as before
+  }
+  const o = j && j.claudeAiOauth;
+  if (!o || typeof o !== 'object') return '';
+  if (!(o.accessToken && o.refreshToken)) return 'empty';
+  const expiresAt = Number(o.expiresAt) || 0;
+  if (!expiresAt || expiresAt > now + OWNER_MARGIN_MS) return '';
+  return expiresAt <= now ? 'idle' : 'soon';
+}
+
+/** What to tell the user for a reason of ownerIdle. self: the owner is the calling chat's own account. */
+function idleText(who, why, self = false) {
+  if (why === 'empty') return `${who} is signed out, so its Chrome bridge cannot start. Sign ${who} in again in Claude Accounts`;
+  if (why === 'busy') return `the login of ${who} is being updated right now. Try again in a minute`;
+  if (self) return `the login of ${who}, this chat's own account, ${why === 'soon' ? 'runs out within 10 minutes' : 'has to be renewed first'}, and this chat renews it soon by itself. Try again in a few minutes`;
+  if (why === 'soon') return `the login of ${who} runs out within 10 minutes, and Claude renews it shortly when ${who} is in use. Try again in a few minutes, or open a chat on ${who}`;
+  return `the login of ${who} is idle (its access token ran out), and starting its Chrome bridge would renew it in the background. Open a chat on ${who}, or use Renew login in Claude Accounts, then try again`;
+}
+
+/** A bridge that was not started: every request fails with why. */
+function idleBridge(why) {
+  const e = Object.assign(new Error(why), { idle: true });
+  const ready = Promise.reject(e);
+  ready.catch(() => {});
+  return { request: () => Promise.reject(e), ready, close: () => {}, dead: () => e, idle: true };
+}
+
+const bridges = new Set();
+let inFlight = 0; // requests waiting for a bridge's answer, in every bridge
+
+/**
+ * Starts Claude's bridge with an account's login (who: its name, for messages; self: it is the calling chat's own
+ * account). request(method, params, {signal, timeoutMs}) -> result. Started detached: when this process ends, the
+ * bridge is not killed with it but sees its input end and finishes by itself, so a renewal of its owner's login in
+ * progress is never cut short.
+ */
+function openBridge(ownerDir, onExit = () => {}, who = path.basename(String(ownerDir || '')), { self = false } = {}) {
+  const why = ownerIdle(ownerDir);
+  if (why) return idleBridge(idleText(who, why, self));
   const env = { ...process.env, CLAUDE_CONFIG_DIR: ownerDir };
   for (const k of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CLAUDE_CODE_SSE_PORT']) delete env[k];
   const [cmd, pre] = /\.js$/i.test(CLAUDE) ? [process.execPath, [CLAUDE]] : [CLAUDE, []];
-  const child = spawn(cmd, [...pre, '--claude-in-chrome-mcp'], { env, cwd: os.tmpdir(), windowsHide: true, stdio: ['pipe', 'pipe', 'ignore'] });
+  const child = spawn(cmd, [...pre, '--claude-in-chrome-mcp'], { env, cwd: os.tmpdir(), windowsHide: true, detached: true, stdio: ['pipe', 'pipe', 'ignore'] });
   bridges.add(child);
   const waiting = new Map();
   let buf = '';
   let seq = 0;
   let dead = null;
+  let closing = false;
+  let ended = false;
+  // Its input ends only when no answer is awaited: the bridge stops at once then, and a call may be renewing the login.
+  const endInput = () => {
+    if (ended || !closing || waiting.size) return;
+    ended = true;
+    try {
+      child.stdin.end();
+    } catch {
+      // already closed
+    }
+    setTimeout(() => child.exitCode === null && child.kill(), CLOSE_GRACE_MS).unref();
+  };
   const fail = (e) => {
     if (dead) return;
     dead = e;
     bridges.delete(child);
-    for (const w of waiting.values()) w.reject(e);
+    for (const w of [...waiting.values()]) w.reject(e);
     waiting.clear();
     onExit();
   };
@@ -130,12 +196,20 @@ function openBridge(ownerDir, onExit = () => {}) {
   const request = (method, params = {}, { signal, timeoutMs = 5 * 60000 } = {}) =>
     new Promise((resolve, reject) => {
       if (dead) return reject(dead);
+      if (closing) return reject(new Error('the Chrome bridge was closed'));
       const id = ++seq;
+      inFlight += 1;
+      let open = true;
       const done = (f) => (v) => {
         clearTimeout(timer);
         if (signal) signal.removeEventListener('abort', stop);
         waiting.delete(id);
+        if (open) {
+          open = false;
+          inFlight -= 1;
+        }
         f(v);
+        endInput();
       };
       const end = { resolve: done(resolve), reject: done(reject) };
       const stop = () => {
@@ -151,8 +225,8 @@ function openBridge(ownerDir, onExit = () => {}) {
       write({ jsonrpc: '2.0', id, method, params });
     });
   const close = () => {
-    child.stdin.end();
-    setTimeout(() => child.exitCode === null && child.kill(), 2000).unref();
+    closing = true;
+    endInput();
   };
   const ready = request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'claude-accounts', version: '1' } }, { timeoutMs: 30000 }).then(() => write({ jsonrpc: '2.0', method: 'notifications/initialized' }));
   ready.catch(() => {});
@@ -178,7 +252,7 @@ async function listOn(bridge) {
 
 /** Browsers connected to an account now (no model, about 2 seconds). */
 async function browsersOf(account, bridge) {
-  const b = bridge || openBridge(account.dir);
+  const b = bridge || openBridge(account.dir, undefined, account.label);
   try {
     await b.ready;
     const list = await listOn(b);
@@ -225,7 +299,7 @@ async function quickBrowsers(accounts, home, typed, keep) {
   if (!ask.length || ask.length !== owners.size) return null;
   try {
     const fresh = (await Promise.all(ask.map(async (a) => {
-      const b = openBridge(a.dir);
+      const b = openBridge(a.dir, undefined, a.label);
       keep(a.dir, b);
       return browsersOf(a, b);
     }))).flat().filter((b) => b.here);
@@ -296,6 +370,26 @@ async function allBrowsers(accounts) {
   const order = (b) => accounts.findIndex((a) => a.dir === b.owner);
   const here = out.filter((b) => b.here).sort((x, y) => order(x) - order(y));
   return { browsers: nameBrowsers(here), problems, raw: here.map((b) => ({ ...b, rawName: b.name })) };
+}
+
+// Chrome's tool list, seen last by any bridge (see serve).
+const toolsFile = (home) => path.join(shared.dataDir(home), 'chrome-tools.json');
+const isTools = (x) => shared.isObject(x) && Array.isArray(x.tools);
+function readTools(home) {
+  try {
+    const x = shared.readJson(toolsFile(home));
+    const tools = isTools(x) ? x.tools.filter((t) => shared.isObject(t) && typeof t.name === 'string' && t.name) : [];
+    return tools.length ? tools : null;
+  } catch {
+    return null;
+  }
+}
+function writeTools(home, tools) {
+  try {
+    shared.update(toolsFile(home), isTools, () => ({ tools, at: Date.now() }));
+  } catch {
+    // only a help
+  }
 }
 
 // ---------- the /chrome command ----------
@@ -424,7 +518,7 @@ async function command(text, { conf = settings(), add = register } = {}) {
   const site = siteToOpen(String(text).trim().split(/\r?\n/).slice(1).join(' ')) || siteToOpen(c.task);
   if (site && linked && people.length === 1 && wanted.length === 1) {
     try {
-      const bridge = kept.get(norm(linked.b.owner)) || openBridge(linked.b.owner);
+      const bridge = kept.get(norm(linked.b.owner)) || openBridge(linked.b.owner, undefined, linked.b.ownerLabel);
       keep(linked.b.owner, bridge);
       await openSite(bridge, linked.b, site, home, linked.a.label);
       lines.push(`OPENED: ${site} in "${linked.b.name}"`);
@@ -473,6 +567,7 @@ function serve({ input = process.stdin, output = process.stdout, me = process.en
   let chromeTools = null;
   let toolRetry = null;
   let retries = 0;
+  let toolsChecked = false;
 
   const idleBridges = new Map(); // owner|deviceId -> timer
   function closeBridge(k) {
@@ -486,9 +581,10 @@ function serve({ input = process.stdin, output = process.stdout, me = process.en
     const k = keyOf(link);
     if (open.has(k)) return open.get(k);
     const p = (async () => {
-      const b = openBridge(link.owner, () => open.get(k) === p && open.delete(k));
+      const b = openBridge(link.owner, () => open.get(k) === p && open.delete(k), label(link.owner), { self: norm(link.owner) === norm(me) });
       try {
         await b.ready;
+        refreshTools(b);
         return b;
       } catch (e) {
         b.close();
@@ -549,15 +645,37 @@ function serve({ input = process.stdin, output = process.stdout, me = process.en
     });
   }
 
+  /** A bridge opened for a call also refreshes the kept tool list (an update of Claude may change it). */
+  function refreshTools(b) {
+    if (toolsChecked) return;
+    toolsChecked = true;
+    b.request('tools/list', {}, { timeoutMs: 20000 }).then((r) => {
+      const tools = r && r.tools;
+      if (!Array.isArray(tools) || !tools.length) return;
+      const changed = chromeTools && JSON.stringify(tools) !== JSON.stringify(chromeTools);
+      if (JSON.stringify(tools) !== JSON.stringify(readTools(home))) writeTools(home, tools);
+      chromeTools = tools;
+      if (changed) send({ jsonrpc: '2.0', method: 'notifications/tools/list_changed' });
+    }, () => {});
+  }
+
+  // Chrome's tools are the same for every browser: kept in a file, so a chat starting (tools/list) starts no bridge.
   async function chromeToolList() {
     if (chromeTools) return chromeTools;
+    const known = readTools(home);
+    if (known) {
+      chromeTools = known;
+      return chromeTools;
+    }
     for (const dir of new Set(mine().map((l) => l.owner))) {
-      const b = openBridge(dir);
+      const b = openBridge(dir, undefined, label(dir), { self: norm(dir) === norm(me) });
       try {
         await b.ready;
         const tools = (await b.request('tools/list', {}, { timeoutMs: 20000 })).tools;
         if (!Array.isArray(tools) || !tools.length) continue;
         chromeTools = tools;
+        toolsChecked = true;
+        writeTools(home, tools);
         return chromeTools;
       } catch {
         // the next owner, or the retry below
@@ -679,6 +797,7 @@ function serve({ input = process.stdin, output = process.stdout, me = process.en
     for (const c of running.values()) c.abort();
     clearTimeout(toolRetry);
     for (const k of [...open.keys()]) closeBridge(k);
+    for (const timer of idleBridges.values()) clearTimeout(timer); // also of a bridge that never started
     for (const h of held.values()) {
       clearTimeout(h.timer);
       h.waits.abort();
@@ -689,12 +808,29 @@ function serve({ input = process.stdin, output = process.stdout, me = process.en
   return stop;
 }
 
+/** Resolves once no bridge has an answer awaited (a call may be renewing its owner's login), or after maxMs. */
+function bridgesSettled(maxMs) {
+  const end = Date.now() + maxMs;
+  return new Promise((resolve) => {
+    const look = () => (inFlight <= 0 || Date.now() >= end ? resolve() : setTimeout(look, 100));
+    look();
+  });
+}
+
 if (require.main === module) {
-  process.on('exit', () => bridges.forEach((c) => c.kill()));
+  // No bridge is killed when this process ends: each was started detached and ends by itself once its input
+  // closes (see openBridge), after the call in progress, so a renewal of its owner's login is never cut short.
+  process.on('exit', () => bridges.forEach((c) => {
+    try {
+      c.stdin.end();
+    } catch {
+      // already closed
+    }
+  }));
   const [mode, ...rest] = process.argv.slice(2);
   if (mode === 'serve') {
     serve();
-    process.stdin.on('end', () => setTimeout(() => process.exit(0), 2500));
+    process.stdin.on('end', () => setTimeout(() => bridgesSettled(30000).then(() => process.exit(0)), 2500));
     for (const s of ['SIGTERM', 'SIGINT', 'SIGHUP']) process.on(s, () => process.exit(0));
   } else if (mode === 'cmd') {
     // The command file passes what was typed on stdin, so the shell never reads it.
@@ -735,4 +871,4 @@ Reply with the result lines only, nothing else, and call no tool. Only if <typed
 `;
 };
 
-module.exports = { siteToOpen, commandFile, allBrowsers, link, unlink, register, parseCommand, nameBrowsers, pickBrowsers, command, toolsFor, switchesBrowser, serve, readLinks, linksFile, openBridge };
+module.exports = { siteToOpen, commandFile, allBrowsers, link, unlink, register, parseCommand, nameBrowsers, pickBrowsers, command, toolsFor, switchesBrowser, serve, readLinks, linksFile, openBridge, ownerIdle, idleText, readTools, OWNER_MARGIN_MS };

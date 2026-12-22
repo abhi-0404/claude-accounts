@@ -239,6 +239,13 @@ test('one accent colour: no chart or git colours, and the accent is defined once
   }
 });
 
+test('"used by others" is one cyan from the theme, in the meters, the chart and the phone page', () => {
+  const css = read('media/panel.css');
+  assert.match(css, /--others: var\(--vscode-terminal-ansiBrightCyan, #3fc5e8\)/);
+  assert.match(css, /vscode-light[^{]*\{ --others: var\(--vscode-terminal-ansiCyan, #[0-9a-f]{6}\)/i);
+  assert.match(read('media/phone.css'), /--others: #3fc5e8;/);
+});
+
 test('every visible colour comes from the VS Code theme (three roles: text, accent, error)', () => {
   for (const f of ['media/panel.css', 'media/chat.css']) {
     const bare = read(f)

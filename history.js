@@ -98,6 +98,8 @@ function record(store, accountKey, plan, now = Date.now()) {
   if (!last || last.s !== sample.s || last.w !== sample.w || last.se !== sample.se || last.we !== sample.we) {
     acc.samples.push(sample);
     changed = true;
+  } else if (sample.at > (last.seen || last.at)) {
+    last.seen = sample.at; // same numbers confirmed later: the last time they were seen (attribution.js); saved with the next change
   }
 
   prune(acc, now);
@@ -143,7 +145,11 @@ function tidy(acc, now) {
   acc.samples.sort(bySample);
   for (const x of acc.samples) {
     const p = out[out.length - 1];
-    if (p && p.se === x.se && p.we === x.we && p.s === x.s && p.w === x.w) continue;
+    if (p && p.se === x.se && p.we === x.we && p.s === x.s && p.w === x.w) {
+      const seen = Math.max(p.seen || p.at, x.seen || x.at); // the later sighting of the same numbers is kept
+      if (seen > p.at) p.seen = seen;
+      continue;
+    }
     out.push(x);
   }
   acc.samples = out;

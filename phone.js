@@ -143,6 +143,7 @@ function pickAccount(store, cwd, candidates) {
 
 /** Accounts as the page shows them (no folders or other local details). */
 function publicAccounts(candidates) {
+  const part = (x) => (x && x.others >= 1 ? { mine: Math.round(x.mine), others: Math.round(x.mine + x.others) - Math.round(x.mine) } : null);
   return (candidates || []).map((c) => ({
     key: c.key,
     label: c.label,
@@ -151,6 +152,8 @@ function publicAccounts(candidates) {
     sessionResetsAt: c.sessionResetsAt || null,
     weekly: Number.isFinite(c.weeklyPercent) ? Math.round(c.weeklyPercent) : null,
     weeklyResetsAt: c.weeklyResetsAt || null,
+    sessionSplit: part(c.split && c.split.session), // how much of the meter this PC used and others used (attribution.js)
+    weeklySplit: part(c.split && c.split.weekly),
   }));
 }
 
@@ -169,6 +172,7 @@ class PhoneChat {
     this.accountKey = accountKey;
     this.proc = null;
     this.procAccount = null;
+    this.ending = null; // a promise while an ended process still runs (see kill)
     this.busy = false;
     this.events = [];
     this.seq = 0;
@@ -265,6 +269,8 @@ class PhoneChat {
     const same = this.procAccount && this.procAccount.key === a.key;
     if (this.proc && (same || this.busy)) return;
     if (this.proc) this.kill();
+    // A process still ending (see kill) has this chat's session open: a second one must not resume it meanwhile.
+    if (this.ending) throw new Error('Claude is still ending the last run of this chat (it may be renewing the login). Send again in a few seconds.');
     this.bringTranscript(a);
     const env = { ...process.env };
     delete env[lib.ENV_KEY];
@@ -280,6 +286,7 @@ class PhoneChat {
     const reader = new stream.LineReader();
     const mapper = new stream.EventMapper();
     proc.stdout.on('data', (d) => {
+      if (this.proc !== proc) return; // being ended (see kill): it has nothing more to say here
       for (const msg of reader.push(d)) for (const ev of mapper.map(msg)) this.onEvent(ev);
     });
     proc.stderr.on('data', (d) => {
@@ -388,9 +395,13 @@ class PhoneChat {
     clearTimeout(this.stopTimer);
     this.stopTimer = setTimeout(() => {
       if (!this.busy) return;
-      this.kill();
-      this.setBusy(false);
-      this.push({ t: 'note', text: 'Stopped' });
+      const stopped = () => {
+        this.setBusy(false);
+        this.push({ t: 'note', text: 'Stopped' });
+      };
+      const ending = this.kill();
+      if (ending) ending.then(stopped); // busy until it has ended: it may be renewing the login
+      else stopped();
     }, STOP_GRACE_MS);
   }
 
@@ -418,16 +429,32 @@ class PhoneChat {
     return { id: this.id, title: this.title, cwd: this.cwd, folder: path.basename(this.cwd), account: this.accountKey, accountLabel: a ? a.label : '', busy: this.busy, sessionId: this.sessionId };
   }
 
+  /**
+   * Ends the Claude process. Near a renewal (its token runs out within 5 minutes) it may be renewing the login, and
+   * stopped halfway the account is signed out: then its input is closed and it gets a moment to end by itself
+   * (lib.endGently), and this returns a promise that ends with it. Otherwise it is stopped at once and this returns null.
+   */
   kill() {
     const proc = this.proc;
     this.proc = null;
-    if (!proc) return;
+    if (!proc) return null;
+    const running = proc.exitCode == null && proc.signalCode == null;
+    if (running && lib.autoCheckBlock(lib.loginState(this.procAccount && this.procAccount.configDir), Date.now(), lib.RENEW_MARGIN_MS) === 'expired') {
+      const ended = new Promise((resolve) => proc.once('exit', () => resolve()));
+      this.ending = ended;
+      ended.then(() => {
+        if (this.ending === ended) this.ending = null;
+      });
+      lib.endGently(proc);
+      return ended;
+    }
     try {
       proc.stdin.end();
     } catch {
       // already closed
     }
     proc.kill();
+    return null;
   }
 
   dispose() {

@@ -50,12 +50,17 @@ test('unticking is remembered until ticked again, and old ones are dropped', () 
   assert.deepEqual(a.decline(d, { key: 'x', start: NOW }, false, NOW + 11 * H).map((x) => x.key), ['x']);
 });
 
-test('a schedule runs once when due, and a long-missed one is dropped instead of run', () => {
-  const list = [{ key: 'k', start: NOW - 2 * MIN }, { key: 'k', start: NOW - 30 * MIN }, { key: 'k', start: NOW + 3 * H }];
-  assert.deepEqual(a.due(list, NOW).map((x) => x.start), [NOW - 2 * MIN]);
-  assert.deepEqual(a.missed(list, NOW).map((x) => x.start), [NOW - 30 * MIN]);
+test('a schedule runs once when due, one missed by less than a window is still due, a longer-missed one is dropped', () => {
+  const list = [{ key: 'k', start: NOW - 2 * MIN }, { key: 'k', start: NOW - 30 * MIN }, { key: 'k', start: NOW - 6 * H }, { key: 'k', start: NOW + 3 * H }];
+  assert.deepEqual(a.due(list, NOW).map((x) => x.start).sort(), [NOW - 30 * MIN, NOW - 2 * MIN]);
+  assert.deepEqual(a.missed(list, NOW).map((x) => x.start), [NOW - 6 * H]);
+  const { send, drop } = a.pickDue(list, NOW);
+  assert.deepEqual(send.map((x) => x.start), [NOW - 2 * MIN], 'one message per account: the latest');
+  assert.deepEqual(drop.map((x) => x.start), [NOW - 30 * MIN]);
+  assert.equal(a.late({ start: NOW - 2 * MIN }, NOW), false);
+  assert.equal(a.late({ start: NOW - 30 * MIN }, NOW), true);
   assert.equal(a.next(list, NOW).start, NOW + 3 * H);
-  const after = a.remove(list, { key: 'k', start: NOW - 2 * MIN });
+  const after = drop.reduce((l, x) => a.remove(l, x), a.remove(list, send[0]));
   assert.equal(a.due(after, NOW).length, 0, 'once it ran it is gone');
 });
 
@@ -174,4 +179,90 @@ test('with a session running, auto-ticked windows follow its real windows; your 
   assert.deepEqual(r.added.map((x) => x.start), [], '13h is covered by your own 15h tick');
   const drift = a.fill(list, [], 'k', slots, NOW);
   assert.equal(drift.moved, 0, 'without a session nothing moves');
+});
+
+test('auto-start every account: the next window is set right away when none runs, or at the end of the running one', () => {
+  const running = { session: { percent: 20, resetsAt: new Date(NOW + 2 * H).toISOString() }, weekly: { percent: 40 } };
+  const r = a.roll([], [{ key: 'idle', plan: { session: { percent: 0, resetsAt: null } } }, { key: 'busy', plan: running }], [], NOW);
+  assert.deepEqual(r.added.map((x) => [x.key, x.start]), [['idle', NOW + 1000], ['busy', NOW + 2 * H]]);
+  assert.ok(r.list.every((x) => x.auto));
+  assert.equal(a.roll(r.list, [{ key: 'idle' }, { key: 'busy', plan: running }], [], NOW + MIN).added.length, 0, 'one at a time: nothing twice');
+});
+
+test('auto-start every account: waits 5 hours after its own message, skips a full week, a recent failure and an unticked window', () => {
+  const sent = { at: NOW - H, ok: true };
+  assert.deepEqual(a.roll([], [{ key: 'k', tried: sent }], [], NOW).added.map((x) => x.start), [NOW + 4 * H], 'Claude has not reported the new window yet');
+  const full = { weekly: { percent: 100, resetsAt: new Date(NOW + 24 * H).toISOString() } };
+  assert.equal(a.roll([], [{ key: 'k', plan: full }], [], NOW).added.length, 0);
+  assert.equal(a.roll([], [{ key: 'k', tried: { at: NOW - H, ok: false } }], [], NOW).added.length, 0);
+  assert.equal(a.roll([], [{ key: 'k', tried: { at: NOW - 4 * H, ok: false } }], [], NOW).added.length, 1, 'tried again later');
+  assert.equal(a.roll([], [{ key: 'k' }], [{ key: 'k', start: NOW }], NOW).added.length, 0);
+});
+
+test('auto-start every account: once Claude reports the real end of the window, the guessed entry moves to it', () => {
+  const sent = { at: NOW, ok: true };
+  let list = a.roll([], [{ key: 'k', tried: sent }], [], NOW).list;
+  assert.deepEqual(list.map((x) => x.start), [NOW + 5 * H], 'a guess: 5 hours after the answer');
+  const real = NOW - 7 * MIN + 5 * H; // Claude began the window on the 10-minute mark before the message
+  const plan = { session: { percent: 1, resetsAt: new Date(real).toISOString() } };
+  list = a.roll(list, [{ key: 'k', plan, tried: sent }], [], NOW + MIN).list;
+  assert.deepEqual(list.map((x) => x.start), [real]);
+  assert.equal(a.roll(list, [{ key: 'k', plan, tried: sent }], [], NOW + 2 * MIN).added.length, 0, 'settled');
+});
+
+test('reflow after an on-time send changes nothing; after a send that crossed a 10-minute mark it moves the next one', () => {
+  const list = [{ key: 'k', start: NOW + 5 * H }];
+  assert.deepEqual(a.reflow(list, 'k', NOW).map((x) => x.start), [NOW + 5 * H]);
+  assert.deepEqual(a.reflow(list, 'k', NOW + 4 * MIN).map((x) => x.start), [NOW + 5 * H + 4 * MIN]);
+});
+
+test('no second message while our own one just began a window, but the next one goes out on time', () => {
+  const tried = { at: NOW, ok: true };
+  assert.match(a.skipReason(null, true, NOW + MIN, tried), /moment ago/);
+  assert.equal(a.skipReason(null, true, NOW + 5 * H - 9 * MIN, tried), null, 'next window: the real end is up to 10 minutes before the guess');
+  assert.equal(a.skipReason(null, true, NOW + MIN, { at: NOW, ok: false }), null);
+});
+
+test('an answer with an error counts as a failure', () => {
+  assert.match(a.answerError('{"type":"result","is_error":true,"result":"Weekly limit reached"}').message, /Weekly limit/);
+  assert.equal(a.answerError('{"type":"result","is_error":false,"result":"ok"}'), null);
+  assert.equal(a.answerError('not json'), null);
+});
+
+test('roll: a reported running window beats an old failure; tiny differences do not move the entry; an unticked window covers 5 hours', () => {
+  const plan = { session: { percent: 1, resetsAt: new Date(NOW + 3 * H).toISOString() } };
+  assert.deepEqual(a.roll([], [{ key: 'k', plan, tried: { at: NOW - H, ok: false } }], [], NOW).added.map((x) => x.start), [NOW + 3 * H]);
+  const list = [{ key: 'k', start: NOW + 3 * H + 160, auto: true }];
+  assert.equal(a.roll(list, [{ key: 'k', plan }], [], NOW).added.length, 0, '160 ms apart: left alone');
+  assert.equal(a.roll([], [{ key: 'k' }], [{ key: 'k', start: NOW - 3 * H }], NOW).added.length, 0, 'unticked 3 hours ago: still inside that window');
+  assert.equal(a.roll([], [{ key: 'k' }], [{ key: 'k', start: NOW - 5 * H - MIN }], NOW).added.length, 1, 'after it: started again');
+});
+
+// ---------- what a review of the background runner found ----------
+
+test('skipReason: a check made after our message that shows no window means the message started none', () => {
+  const now = Date.UTC(2026, 11, 22, 12, 0);
+  const tried = { at: now - 30 * 60e3, ok: true };
+  assert.match(a.skipReason({ fetchedAt: now - 40 * 60e3, session: null }, true, now, tried), /moment ago/, 'a copy older than the message says nothing');
+  assert.equal(a.skipReason({ fetchedAt: now - 10 * 60e3, session: null }, true, now, tried), null);
+  assert.equal(a.skipReason({ fetchedAt: now - 10 * 60e3, session: { resetsAt: new Date(now - 60e3).toISOString() } }, true, now, tried), null);
+  assert.match(a.skipReason({ fetchedAt: now - 10 * 60e3, session: { resetsAt: new Date(now + 3600e3).toISOString() } }, true, now, tried), /already running/);
+  assert.match(a.skipReason(null, true, now, tried), /moment ago/);
+});
+
+test('skipReason: a message being sent blocks for 3 minutes; an older unfinished one does not', () => {
+  const now = Date.UTC(2026, 11, 22, 12, 0);
+  assert.match(a.skipReason(null, true, now, { at: now - 60e3, ok: null, pending: true }), /being sent/);
+  assert.equal(a.skipReason(null, true, now, { at: now - 4 * 60e3, ok: null, pending: true }), null);
+});
+
+test('roll: a message that could not be sent is retried after 10 minutes, a refused one after 3 hours, a pending one after 3 minutes', () => {
+  const now = Date.UTC(2026, 11, 22, 12, 0);
+  const at = (tried) => a.roll([], [{ key: 'k', plan: null, tried }], [], now).list.length;
+  assert.equal(at({ at: now - 5 * 60e3, ok: false, transient: true }), 0);
+  assert.equal(at({ at: now - 11 * 60e3, ok: false, transient: true }), 1);
+  assert.equal(at({ at: now - 11 * 60e3, ok: false }), 0);
+  assert.equal(at({ at: now - 3 * 3600e3 - 60e3, ok: false }), 1);
+  assert.equal(at({ at: now - 60e3, ok: null, pending: true }), 0);
+  assert.equal(at({ at: now - 4 * 60e3, ok: null, pending: true }), 1);
 });

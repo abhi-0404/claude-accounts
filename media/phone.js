@@ -45,6 +45,14 @@
 
   const pct = (n) => (n == null ? '?' : `${n}%`);
   const barClass = (n) => (n >= 85 ? 'high' : n >= 60 ? 'mid' : '');
+  // A meter bar; with a split, your part keeps the level color and the others' part has its own.
+  const bar = (n, split) => {
+    const w = Math.min(100, n || 0);
+    if (!split) return `<div class="bar"><i class="${barClass(n)}" style="width:${w}%"></i></div>`;
+    const mine = Math.min(100, split.mine);
+    return `<div class="bar split" title="You (this PC): ${split.mine}%&#10;Others (elsewhere): ${split.others}%&#10;Estimated from when this PC was active."><i class="${barClass(n)}" style="width:${mine}%"></i><i class="others" style="width:${Math.max(0, Math.min(100 - mine, split.others))}%"></i></div>`;
+  };
+  const othersTag = (split) => (split ? ` <span class="others-tag"><i></i>${split.others}% others</span>` : '');
   const ago = (ms) => {
     if (!ms) return '';
     const m = Math.round((Date.now() - ms) / 60000);
@@ -56,9 +64,10 @@
   };
   const resetIn = (iso) => {
     if (!iso) return '';
-    const m = Math.round((new Date(iso).getTime() - Date.now()) / 60000);
-    if (m <= 0) return 'resetting';
-    return m < 60 ? `resets in ${m} min` : `resets in ${Math.round(m / 60)} h`;
+    const ms = new Date(iso).getTime() - Date.now();
+    if (!(ms > 0)) return 'resetting';
+    if (ms < 36e5) return `resets in ${Math.min(59, Math.ceil(ms / 6e4))} min`; // under an hour: minutes, never "1 h"
+    return `resets in ${Math.round(ms / 36e5)} h`;
   };
   const acctLabel = (key) => (state.accounts.find((a) => a.key === key) || {}).label || 'No account';
   const acctOptions = (selected) =>
@@ -122,8 +131,8 @@
     const accts = state.accounts
       .map(
         (a) => `<div class="card acct${a.signedIn ? '' : ' out'}"><div class="name">${esc(a.label)}</div>
-        ${a.signedIn ? `<div class="small">5-hour ${pct(a.session)} ${esc(resetIn(a.sessionResetsAt))}</div><div class="bar"><i class="${barClass(a.session)}" style="width:${Math.min(100, a.session || 0)}%"></i></div>
-        <div class="small">Week ${pct(a.weekly)}</div><div class="bar"><i class="${barClass(a.weekly)}" style="width:${Math.min(100, a.weekly || 0)}%"></i></div>` : '<div class="small">Signed out</div>'}</div>`
+        ${a.signedIn ? `<div class="small">5-hour ${pct(a.session)} ${esc(resetIn(a.sessionResetsAt))}${othersTag(a.sessionSplit)}</div>${bar(a.session, a.sessionSplit)}
+        <div class="small">Week ${pct(a.weekly)}${othersTag(a.weeklySplit)}</div>${bar(a.weekly, a.weeklySplit)}` : '<div class="small">Signed out</div>'}</div>`
       )
       .join('');
     const open = state.open

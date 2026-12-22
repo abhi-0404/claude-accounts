@@ -251,3 +251,53 @@ test('unpairing locks every phone out', async () => {
     assert.equal((await call('/api/state', null, key)).status, 401);
   });
 });
+
+test('a chat process near a renewal is ended gently: no second process on its session until it is gone, and Stop stays busy until then', async () => {
+  await withServer(async ({ server, call, calls, work, accts }) => {
+    const key = (await call('/api/pair', { code: server.pairingCode() })).data.key;
+    const cred = (expiresAt) => {
+      fs.mkdirSync(accts[0].configDir, { recursive: true });
+      fs.writeFileSync(path.join(accts[0].configDir, '.credentials.json'), JSON.stringify({ claudeAiOauth: { accessToken: 'a', refreshToken: 'r', expiresAt } }));
+    };
+    cred(Date.now() + 2 * 60e3); // within Claude's 5 minutes: it may be renewing
+    const open = await call('/api/open', { cwd: work }, key);
+    await call('/api/send', { chat: open.data.id, text: 'hi' }, key);
+    const chat = server.chats.get(open.data.id);
+    const first = calls[0].proc;
+    first.kill = () => (first.killed = true); // this fake ends only when told
+    const ending = chat.kill();
+    assert.ok(ending, 'given time to end by itself');
+    assert.equal(first.stdin.writableEnded, true, 'its input is closed');
+    assert.ok(!first.killed, 'not stopped at once');
+    const refused = await call('/api/send', { chat: open.data.id, text: 'again' }, key);
+    assert.equal(refused.status, 400);
+    assert.match(refused.data.error, /still ending/);
+    assert.equal(calls.length, 1, 'no second process on the same session');
+    first.emit('exit', 0);
+    await ending;
+    await call('/api/send', { chat: open.data.id, text: 'again' }, key);
+    assert.equal(calls.length, 2, 'started once the old one was gone');
+
+    // Stop: busy until the process has ended.
+    const second = calls[1].proc;
+    second.kill = () => (second.killed = true);
+    await new Promise((r) => setTimeout(r, 100));
+    chat.permissions.clear(); // left unanswered, so this fake does not finish the reply by itself
+    chat.stop();
+    await new Promise((r) => setTimeout(r, 3300));
+    assert.equal(chat.busy, true, 'still busy while it ends');
+    assert.ok(!second.killed);
+    second.emit('exit', 0);
+    await new Promise((r) => setTimeout(r, 20));
+    assert.equal(chat.busy, false);
+    assert.ok(chat.events.some((e) => e.ev.t === 'note' && e.ev.text === 'Stopped'));
+
+    // A login far from renewal: stopped at once, as before.
+    cred(Date.now() + 6 * 3600e3);
+    await call('/api/send', { chat: open.data.id, text: 'once more' }, key);
+    const third = calls[2].proc;
+    third.kill = () => (third.killed = true);
+    assert.equal(chat.kill(), null);
+    assert.equal(third.killed, true);
+  });
+});

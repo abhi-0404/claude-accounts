@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "Claude Accounts",
   "description": "Use several Claude Code accounts in VS Code. Chat in your own tab, watch each account's 5-hour and weekly usage live, switch accounts in one click, and find every chat and project in one panel.",
-  "version": "0.19.0",
+  "version": "0.25.0",
   "publisher": "abhi-0404",
   "license": "MIT",
   "engines": {
@@ -39,6 +39,12 @@
         {
           "id": "claudeAccounts.browsers",
           "name": "Browsers",
+          "visibility": "collapsed",
+          "icon": "resources/accounts.svg"
+        },
+        {
+          "id": "claudeAccounts.mcp",
+          "name": "MCP Servers",
           "visibility": "collapsed",
           "icon": "resources/accounts.svg"
         }
@@ -137,6 +143,18 @@
         "icon": "$(refresh)"
       },
       {
+        "command": "claudeAccounts.mcpRefresh",
+        "title": "Refresh MCP Servers",
+        "category": "Claude Accounts",
+        "icon": "$(refresh)"
+      },
+      {
+        "command": "claudeAccounts.mcpCopyDetail",
+        "title": "Copy Error Detail",
+        "category": "Claude Accounts",
+        "icon": "$(copy)"
+      },
+      {
         "command": "claudeAccounts.browsersConnect",
         "title": "Connect Accounts to Browsers",
         "category": "Claude Accounts",
@@ -218,6 +236,11 @@
           "group": "navigation@2"
         },
         {
+          "command": "claudeAccounts.mcpRefresh",
+          "when": "view == claudeAccounts.mcp",
+          "group": "navigation@1"
+        },
+        {
           "command": "claudeAccounts.openChat",
           "when": "view == claudeAccounts.panel",
           "group": "navigation@0"
@@ -254,6 +277,11 @@
         }
       ],
       "view/item/context": [
+        {
+          "command": "claudeAccounts.mcpCopyDetail",
+          "when": "view == claudeAccounts.mcp && viewItem == mcpDetail",
+          "group": "inline"
+        },
         {
           "command": "claudeAccounts.browsersConnect",
           "when": "view == claudeAccounts.browsers && viewItem == browser",
@@ -318,6 +346,10 @@
         }
       ],
       "commandPalette": [
+        {
+          "command": "claudeAccounts.mcpCopyDetail",
+          "when": "false"
+        },
         {
           "command": "claudeAccounts.switch",
           "when": "false"
@@ -419,6 +451,18 @@
           "scope": "application",
           "default": true,
           "description": "Keep usage up to date by checking with Claude while the panel is open and the window is focused. See refreshSeconds for how often."
+        },
+        "claudeAccounts.autoStartAll": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "Auto-start every signed-in account: when its 5-hour session window ends (or when none is running), one tiny message with the cheapest model starts the next one, so no account sits idle. Untick a window in the Usage section to skip that window. An account whose sign-in is empty is skipped; turn this off to stop it for all accounts."
+        },
+        "claudeAccounts.autoStartInBackground": {
+          "type": "boolean",
+          "scope": "application",
+          "default": true,
+          "description": "Start each account's next 5-hour session window even when no editor is open, using a Windows scheduled task that runs every 5 minutes. Needs Node.js installed and auto-start of every account turned on. Turn this off to remove the task."
         },
         "claudeAccounts.autoStartOnAlert": {
           "type": "boolean",
