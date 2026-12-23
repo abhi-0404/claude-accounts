@@ -1,5 +1,14 @@
 # Handoff
 
+## 2026-12-24: 0.27.1, projects of one account in one browser
+
+- Cause, reproduced in the real Chrome: Claude's extension ties the "Claude (MCP)" group to its first tab. When that tab closes, the group is dissolved and every chat gets "Tab N is not in Claude's tab group".
+- chrome-link.js serve(): ownTab (makes a tab, and the group when missing), holdsGroup (the first tab is not closed while others are open), reopen (a lost tab this chat made comes back at its last address; the step is not repeated), navigate without a tabId gets its own tab. Owners in chrome-tabs.json carry the project folder name.
+- A tab of a dissolved group stays in Chrome outside the group; no tool can close it, the user does.
+- Claude's extension has separate groups per session, but only for hosts such as the desktop app; `claude --claude-in-chrome-mcp` never sets it, so all chats share one group.
+- test/fixtures/fake-bridge.js: FAKE_GROUP behaves like the real group. Tests: test/chrome-link.test.js.
+- Possible bug, not fixed: with a session started by the user, the background agent uses an old plan and queues "start now" every 5 minutes; the editor drops it each time. No message is sent. agent.js runOnce could check live usage first.
+
 ## 2026-12-23: 0.27.0, many chats in one browser, tabs in the same window
 
 - chrome-link.js: the lock per browser is gone. Tabs are claimed per chat in `<data>/chrome-tabs.json` (claim, unclaim, tabUsers; 10 minutes, or until the chat's process ends). Tests: test/chrome-link.test.js. Making the tab group takes a short turn per browser (groupTurn, 10 s at most), so two chats never make two groups.

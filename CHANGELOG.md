@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.27.1
+
+- Several projects on the same account can use one linked Chrome browser at the same time without breaking each other. Chrome drops Claude's whole tab group when the group's first tab closes, so one chat tidying up took the tabs of every other chat away. That tab now stays open while other tabs are in the group.
+- If the group is closed anyway (for example you close its window), each chat gets its page open again in a new tab and is told to repeat its last step. Nothing is repeated by itself.
+- Opening a page without naming a tab gives the chat a tab of its own. Before, it used the group's first tab, the same for every chat, or failed when there was no group yet.
+- "In use by" now also names the project, since two chats can be on one account.
+
 ## 0.27.0
 
 - Several chats, also of different accounts, can use one linked Chrome browser at the same time. Before, they waited for each other. Each chat works in its own tab: a tab another chat uses is refused at once, with the advice to open a new one, and is free again when it is closed, when that chat ends, or after 10 minutes without use. Chats that were already open keep the old behaviour until they are started again.
