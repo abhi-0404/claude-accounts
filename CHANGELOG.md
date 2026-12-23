@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.27.2
+
+- Background auto-start no longer queues the same account again every 5 minutes when you had already started a session yourself. It now asks for the live usage before it queues a "start now", and an editor that skips an entry shares why. No extra messages were sent by the old behaviour, only log lines and lock files.
+
 ## 0.27.1
 
 - Several projects on the same account can use one linked Chrome browser at the same time without breaking each other. Chrome drops Claude's whole tab group when the group's first tab closes, so one chat tidying up took the tabs of every other chat away. That tab now stays open while other tabs are in the group.

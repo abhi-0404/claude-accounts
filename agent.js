@@ -194,6 +194,14 @@ async function runOnce(d) {
     list = autostart.remove(list, item);
     if (!d.dryRun) quiet(d, 'an entry was not removed', () => d.state.set('autoStarts', (cur) => autostart.remove(autostart.normalize(cur), item)));
   };
+  // "Start now" from old usage may be wrong: a session begun since then is running, an editor that knows it drops the
+  // entry, and the next run would queue it again, every 5 minutes. So the usage is asked first, only for these.
+  const declined = d.state.get('autoStartsDeclined') || [];
+  const tried = d.state.get('autoStartTried') || {};
+  for (const r of ready) {
+    if (fresh(r.plan, d.now()) || d.now() > deadline - START_CUTOFF_MS || Number.isFinite(autostart.windowEnd(r.plan, tried[r.key], d.now()))) continue;
+    if (autostart.roll(list, [{ key: r.key, plan: r.plan, tried: tried[r.key] }], declined, d.now()).added.length) await checkLive(d, r);
+  }
   queue();
 
   // Missed by more than a window: sending now would not start the window it was meant for.

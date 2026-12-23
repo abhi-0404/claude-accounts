@@ -1,5 +1,11 @@
 # Handoff
 
+## 2026-12-24: 0.27.2, auto-start queued again and again
+
+- Seen on Kaya, 23 Dec 20:45 to 22:06: the user had started a session, the agent had only old usage and queued "start now" on every run, and an editor dropped it each time without telling the agent.
+- agent.js runOnce: before queueing a "start now" from usage older than 10 minutes, checkLive is asked, only for accounts roll() would queue.
+- extension.js tellAgent + autostart.sharePlan: an editor that skips an entry saves its usage to agentPlans, so it also works for logins the agent may not ask. Tests: test/agent.test.js.
+
 ## 2026-12-24: 0.27.1, projects of one account in one browser
 
 - Cause, reproduced in the real Chrome: Claude's extension ties the "Claude (MCP)" group to its first tab. When that tab closes, the group is dissolved and every chat gets "Tab N is not in Claude's tab group".
@@ -7,7 +13,6 @@
 - A tab of a dissolved group stays in Chrome outside the group; no tool can close it, the user does.
 - Claude's extension has separate groups per session, but only for hosts such as the desktop app; `claude --claude-in-chrome-mcp` never sets it, so all chats share one group.
 - test/fixtures/fake-bridge.js: FAKE_GROUP behaves like the real group. Tests: test/chrome-link.test.js.
-- Possible bug, not fixed: with a session started by the user, the background agent uses an old plan and queues "start now" every 5 minutes; the editor drops it each time. No message is sent. agent.js runOnce could check live usage first.
 
 ## 2026-12-23: 0.27.0, many chats in one browser, tabs in the same window
 

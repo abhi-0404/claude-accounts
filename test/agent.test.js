@@ -656,3 +656,42 @@ test('a renewal started earlier for the account and still running is not joined 
   await agent.runAgent(fresh.deps);
   assert.equal(fresh.sends.length, 1);
 });
+
+test('a session begun by the user, with only old usage kept: it is asked once, and nothing is queued again and again', async (t) => {
+  const old = { session: { percent: 7, resetsAt: iso(T0 - MIN) }, weekly: week, fetchedAt: T0 - 5 * H };
+  const r = rig(t, { plan: old });
+  r.fetchPlan = { session: { percent: 1, resetsAt: iso(T0 + 4 * H) }, weekly: week };
+  const queued = [];
+  for (let i = 0; i < 6; i += 1) {
+    queued.push(...(await agent.runOnce(r.deps)).added);
+    r.state.set('autoStarts', (cur) => (cur || []).filter((x) => x.start > r.clock.t + MIN)); // an editor drops a "start now"
+    r.clock.t += 5 * MIN;
+  }
+  assert.deepEqual(queued.map((x) => x.start), [T0 + 4 * H], 'one entry, at the end of the running session');
+  assert.equal(r.fetched, 1);
+  assert.equal(r.sends.length, 0);
+});
+
+test('a login that may not be asked: the usage an editor shares stops the queueing too', async (t) => {
+  const r = rig(t, { plan: { session: { percent: 7, resetsAt: iso(T0 - MIN) }, weekly: week, fetchedAt: T0 - 5 * H } });
+  r.deps.login = () => ({ expiresAt: T0 - MIN, hasTokens: true });
+  const known = { session: { percent: 1, resetsAt: iso(T0 + 4 * H) }, weekly: week, fetchedAt: T0 - 2 * MIN, other: 'x' };
+  r.state.set('agentPlans', (cur) => autostart.sharePlan(cur, KEY, known));
+  const out = await agent.runOnce(r.deps);
+  assert.deepEqual(out.added.map((x) => x.start), [T0 + 4 * H]);
+  assert.equal(r.fetched, 0);
+  const before = r.state.get('agentPlans');
+  for (const plan of [{ ...known, session: null, fetchedAt: T0 - 3 * MIN }, null, {}]) r.state.set('agentPlans', (cur) => autostart.sharePlan(cur, KEY, plan));
+  assert.deepEqual(r.state.get('agentPlans'), before, 'older or no usage changes nothing, and loses nothing');
+  assert.equal('other' in r.state.get('agentPlans')[KEY], false, 'only what is needed is kept');
+});
+
+test('no usage is asked for an account that would not be queued: used-up week, a refused message, an unticked window', async (t) => {
+  const old = { session: null, weekly: week, fetchedAt: T0 - 5 * H };
+  for (const [plan, key, value] of [[{ ...old, weekly: { ...week, percent: 100 } }], [old, 'autoStartTried', { [KEY]: { at: T0 - H, ok: false } }], [old, 'autoStartsDeclined', [{ key: KEY, start: T0 - MIN }]]]) {
+    const r = rig(t, { plan });
+    if (key) r.state.set(key, () => value);
+    await agent.runOnce(r.deps);
+    assert.equal(r.fetched, 0);
+  }
+});
