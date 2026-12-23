@@ -2,8 +2,7 @@
 // accounts linked to it (many to many). No model is used; browsers are looked up when the view is open.
 const path = require('path');
 const chromeLink = require('./chrome-link');
-const broker = require('./broker');
-const shared = require('./shared');
+const helper = require('./chrome-helper');
 
 const norm = (d) => String(d || '').trim().replace(/\//g, '\\').replace(/\\+$/, '').toLowerCase();
 
@@ -24,7 +23,7 @@ function rows(found, links, accounts, holder = () => null, idle = () => '') {
 }
 
 /** Registers the view; its commands are returned for the extension to register. deps: vscode, log, accounts(), home(), script(). */
-function register({ vscode, log, accounts, home, script }) {
+function register({ vscode, log, accounts, home, script, helperDir }) {
   const changed = new vscode.EventEmitter();
   let found = null;
   let problems = [];
@@ -43,10 +42,7 @@ function register({ vscode, log, accounts, home, script }) {
     });
     return loading;
   };
-  const current = () => rows(found || [], chromeLink.readLinks(home()), accounts(), (b) => {
-    const s = broker.status(`chrome-${b.deviceId}`, { dir: path.join(shared.dataDir(home()), 'locks', 'chrome') });
-    return s.holder ? s.holder.owner : null;
-  }, (dir) => idle.get(norm(dir)) || '');
+  const current = () => rows(found || [], chromeLink.readLinks(home()), accounts(), (b) => chromeLink.tabUsers(home(), b.deviceId).join(', ') || null, (dir) => idle.get(norm(dir)) || '');
   const item = (label, o = {}) => Object.assign(new vscode.TreeItem(label, o.open ? vscode.TreeItemCollapsibleState.Expanded : vscode.TreeItemCollapsibleState.None), o);
 
   const provider = {
@@ -95,7 +91,20 @@ function register({ vscode, log, accounts, home, script }) {
     else vscode.window.showInformationMessage(`Connected ${who.map((w) => w.label).join(', ')} to ${to.map((b) => b.name).join(', ')}.${fresh ? ' Reload the window once so open chats get the browser tools.' : ''}`);
   }
 
+  /** Adding the same-window helper: everything except the click that Chrome wants from the user. */
+  async function sameWindow() {
+    const exe = helper.chromeExe();
+    const all = exe ? helper.profiles() : [];
+    if (!all.length) return vscode.window.showWarningMessage('No Chrome profile with the Claude extension was found on this computer.');
+    const pick = await vscode.window.showQuickPick(all.map((p) => ({ label: p.name, description: p.added ? 'helper added' : 'helper not added yet', p })), { placeHolder: 'In which Chrome profile should Claude open its tabs in the same window?' });
+    if (!pick) return undefined;
+    if (pick.p.added) return vscode.window.showInformationMessage(`The helper is already added to "${pick.label}". Claude opens its tabs in the window you have open there.`);
+    helper.openGuide(exe, pick.p.id, helperDir());
+    return vscode.window.showInformationMessage(`A short guide opened in Chrome ("${pick.label}"). Follow its 3 steps once, and Claude opens its tabs in the window you have open.`);
+  }
+
   return {
+    sameWindow,
     disposables: [changed, vscode.window.registerTreeDataProvider('claudeAccounts.browsers', provider)],
     connect,
     refresh: () => {

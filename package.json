@@ -2,7 +2,7 @@
   "name": "claude-accounts",
   "displayName": "Claude Accounts",
   "description": "Use several Claude Code accounts in VS Code. Chat in your own tab, watch each account's 5-hour and weekly usage live, switch accounts in one click, and find every chat and project in one panel.",
-  "version": "0.26.0",
+  "version": "0.27.0",
   "publisher": "abhi-0404",
   "license": "MIT",
   "engines": {
@@ -161,6 +161,12 @@
         "icon": "$(plug)"
       },
       {
+        "command": "claudeAccounts.browsersSameWindow",
+        "title": "Open Claude Tabs in the Same Chrome Window",
+        "category": "Claude Accounts",
+        "icon": "$(multiple-windows)"
+      },
+      {
         "command": "claudeAccounts.browsersDisconnect",
         "title": "Disconnect",
         "category": "Claude Accounts",
@@ -234,6 +240,11 @@
           "command": "claudeAccounts.browsersRefresh",
           "when": "view == claudeAccounts.browsers",
           "group": "navigation@2"
+        },
+        {
+          "command": "claudeAccounts.browsersSameWindow",
+          "when": "view == claudeAccounts.browsers",
+          "group": "navigation@3"
         },
         {
           "command": "claudeAccounts.mcpRefresh",

@@ -25,6 +25,7 @@ const rating = require('./rating');
 const autostart = require('./autostart');
 const shared = require('./shared');
 const chromeLink = require('./chrome-link');
+const chromeHelper = require('./chrome-helper');
 const browsers = require('./browsers');
 const mcpStatus = require('./mcp-status');
 const settingsSync = require('./sync');
@@ -1173,6 +1174,7 @@ function installChromeCommand() {
       fs.writeFileSync(tmp, text);
       fs.renameSync(tmp, path.join(bin, f));
     }
+    chromeHelper.copyHelper(path.join(ctx.extensionPath, chromeHelper.FOLDER), path.join(dataDir(), chromeHelper.FOLDER));
     if (!homeDir() || !fs.existsSync(homeDir())) return;
     const file = path.join(homeDir(), 'commands', 'chrome.md');
     const text = chromeLink.commandFile(path.join(bin, 'chrome-link.js'));
@@ -2940,7 +2942,7 @@ function activate(context) {
       },
     },
   });
-  const browserView = browsers.register({ vscode, log, accounts: () => accounts().filter((a) => a.configDir && !signedOut(a)).map((a) => ({ label: a.label, dir: a.configDir })), home: homeDir, script: () => path.join(dataDir(), 'bin', 'chrome-link.js') });
+  const browserView = browsers.register({ vscode, log, accounts: () => accounts().filter((a) => a.configDir && !signedOut(a)).map((a) => ({ label: a.label, dir: a.configDir })), home: homeDir, script: () => path.join(dataDir(), 'bin', 'chrome-link.js'), helperDir: () => path.join(dataDir(), chromeHelper.FOLDER) });
 
   context.subscriptions.push(
     statusBar,
@@ -2974,6 +2976,7 @@ function activate(context) {
     ...browserView.disposables,
     reg('claudeAccounts.browsersRefresh', browserView.refresh),
     reg('claudeAccounts.browsersConnect', browserView.connect),
+    reg('claudeAccounts.browsersSameWindow', browserView.sameWindow),
     reg('claudeAccounts.browsersDisconnect', browserView.disconnect),
     ...mcpView.disposables,
     reg('claudeAccounts.mcpRefresh', mcpView.refresh),

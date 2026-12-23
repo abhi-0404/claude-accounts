@@ -35,7 +35,7 @@ function server(cf, account, extra = {}) {
       buf = buf.slice(i + 1);
     }
   });
-  const stop = c.serve({ input, output, me: path.join(cf.home, account), conf: cf, idleMs: 150, ...extra });
+  const stop = c.serve({ input, output, me: path.join(cf.home, account), conf: cf, ...extra });
   const until = async (f, ms = 8000) => {
     const end = Date.now() + ms;
     for (;;) {
@@ -119,20 +119,65 @@ test('a chat cannot move itself to another browser', async (t) => {
   assert.match((await s.call('navigate', {})).content[0].text, /abab2222/, 'one browser needs no name');
 });
 
-test('two accounts take turns on one browser, and unlinking stops use at once', async (t) => {
+test('many chats use one browser at the same time, and unlinking stops use at once', async (t) => {
+  const cf = conf();
+  await run(cf, 'Naitik, Abhi, Kaya to Kaya Work');
+  const chats = ['naitik', 'abhi', 'kaya', 'naitik'].map((x) => server(cf, x)); // also two chats of one account
+  for (const s of chats) t.after(s.stop);
+  process.env.FAKE_SLOW = path.join(cf.home, 'slow');
+  process.env.FAKE_SLOW_MS = '1500';
+  t.after(() => {
+    delete process.env.FAKE_SLOW;
+    delete process.env.FAKE_SLOW_MS;
+  });
+  await Promise.all(chats.map((s) => s.call('navigate', {}))); // bridges up
+  const r = await Promise.all(chats.map((s) => s.call('slow_call', {})));
+  assert.deepEqual(r.map((x) => x.content[0].text), Array(4).fill('slow done'));
+  const times = fs.readFileSync(process.env.FAKE_SLOW, 'utf8').trim().split('\n').map((l) => l.split(' ').map(Number));
+  assert.equal(times.length, 4);
+  assert.ok(Math.max(...times.map((x) => x[0])) < Math.min(...times.map((x) => x[1])), 'all four ran at the same moment');
+  await run(cf, 'disconnect Abhi from Kaya Work');
+  assert.equal((await chats[1].call('navigate', {})).isError, true);
+  assert.match((await chats[0].call('navigate', {})).content[0].text, /abab2222/, 'the others go on');
+});
+
+test('a tab belongs to the chat that uses it; another chat is told to open its own, without waiting', async (t) => {
   const cf = conf();
   await run(cf, 'Naitik, Abhi to Kaya Work');
-  const a = server(cf, 'naitik', { idleMs: 700 });
-  const b = server(cf, 'abhi', { waitMs: 5000 });
+  const a = server(cf, 'naitik');
+  const b = server(cf, 'abhi');
   t.after(a.stop);
   t.after(b.stop);
-  await a.call('navigate', {});
-  assert.match((await b.call('browser_links')).content[0].text, /in use by Naitik/);
-  const t0 = Date.now();
-  assert.match((await b.call('navigate', {})).content[0].text, /abab2222/);
-  assert.ok(Date.now() - t0 > 300, 'waited for the first to let go');
-  await run(cf, 'disconnect Abhi from Kaya Work');
-  assert.equal((await b.call('navigate', {})).isError, true);
+  const tab = Number((await a.call('tabs_create_mcp')).content[0].text.match(/Tab ID: (\d+)/)[1]);
+  assert.match((await b.call('browser_links')).content[0].text, /in use by Naitik, and you can use it at the same time/);
+  assert.match((await b.call('tabs_context_mcp')).content.at(-1).text, new RegExp(`In use by other chats now: ${tab} \\(Naitik\\)`));
+  assert.doesNotMatch((await a.call('tabs_context_mcp')).content.at(-1).text, /In use by other chats now/);
+  for (const [name, args] of [['navigate', { tabId: tab }], ['navigate', { tabId: String(tab) }], ['browser_batch', { actions: [{ name: 'navigate', input: { tabId: tab } }] }], ['tabs_close_mcp', { tabId: tab }]]) {
+    const r = await b.call(name, args);
+    assert.equal(r.isError, true, name);
+    assert.match(r.content[0].text, /in use by another chat \(Naitik\)\. Open your own with tabs_create_mcp/);
+  }
+  assert.match((await a.call('navigate', { tabId: tab })).content[0].text, /navigate on abab2222/);
+  assert.equal((await b.call('navigate', { tabId: 99 })).isError, undefined, 'a tab nobody uses is free');
+  await a.call('tabs_close_mcp', { tabId: tab });
+  assert.equal((await b.call('navigate', { tabId: tab })).isError, undefined, 'let go when closed');
+  assert.match((await a.call('navigate', { tabId: 99 })).content[0].text, /in use by another chat \(Abhi\)/);
+  b.stop();
+  assert.equal((await a.call('navigate', { tabId: 99 })).isError, undefined, 'let go when the chat ends');
+});
+
+test('tabs of a chat that crashed or went quiet are free again', async (t) => {
+  const cf = conf();
+  await run(cf, 'Naitik to Kaya Work');
+  const file = path.join(path.dirname(c.linksFile(cf.home)), 'chrome-tabs.json');
+  const tab = (at, pid) => ({ chat: 'other', pid, owner: 'Abhi', at });
+  fs.writeFileSync(file, JSON.stringify({ tabs: { 'abab2222|1': tab(Date.now(), 2 ** 30), 'abab2222|2': tab(Date.now() - 11 * 60000, process.pid), 'abab2222|3': tab(Date.now(), process.pid) } }));
+  const s = server(cf, 'naitik');
+  t.after(s.stop);
+  assert.deepEqual(c.tabUsers(cf.home, 'abab2222'), ['Abhi']);
+  assert.equal((await s.call('navigate', { tabId: 1 })).isError, undefined, 'its process is gone');
+  assert.equal((await s.call('navigate', { tabId: 2 })).isError, undefined, 'not used for 10 minutes');
+  assert.equal((await s.call('navigate', { tabId: 3 })).isError, true, 'still in use');
 });
 
 test('a browser that was closed gives a clear error', async (t) => {
@@ -161,34 +206,51 @@ test('a browser that goes away is never replaced by another one', async (t) => {
   assert.match((await s.call('navigate', {})).content[0].text, /not connected/);
 });
 
-test('a call waiting for its turn does not run once its link is gone', async (t) => {
+test('tabs made and closed inside a batch count too', async (t) => {
   const cf = conf();
   await run(cf, 'Naitik, Abhi to Kaya Work');
-  const a = server(cf, 'naitik', { idleMs: 1200 });
-  const b = server(cf, 'abhi', { waitMs: 8000 });
+  process.env.FAKE_BATCH = '1';
+  t.after(() => delete process.env.FAKE_BATCH);
+  const a = server(cf, 'naitik');
+  const b = server(cf, 'abhi');
   t.after(a.stop);
   t.after(b.stop);
-  await a.call('navigate', {});
-  const waiting = b.call('navigate', {});
-  await new Promise((r) => setTimeout(r, 200));
-  await run(cf, 'disconnect Abhi from all');
-  const r = await waiting;
-  assert.equal(r.isError, true);
-  assert.match(r.content[0].text, /was disconnected/);
+  await a.call('browser_batch', { actions: [{ name: 'tabs_create_mcp', input: {} }] });
+  assert.match((await b.call('navigate', { tabId: 555 })).content[0].text, /in use by another chat \(Naitik\)/);
+  delete process.env.FAKE_BATCH;
+  await a.call('navigate', { tabId: 556 });
+  await a.call('browser_batch', { actions: [{ name: 'tabs_close_mcp', input: { tabId: 556 } }] });
+  assert.equal((await b.call('navigate', { tabId: 556 })).isError, undefined);
 });
 
-test('cancelling a wait does not spoil the next call', async (t) => {
+test('making the tab group is done by one chat at a time, and a stuck turn stops nobody for long', async (t) => {
   const cf = conf();
-  await run(cf, 'Naitik, Abhi to Kaya Work');
-  const a = server(cf, 'naitik', { idleMs: 900 });
-  const b = server(cf, 'abhi', { waitMs: 8000 });
-  t.after(a.stop);
-  t.after(b.stop);
-  await a.call('navigate', {});
-  b.input.write(JSON.stringify({ jsonrpc: '2.0', id: 900, method: 'tools/call', params: { name: 'navigate', arguments: {} } }) + '\n');
-  await new Promise((r) => setTimeout(r, 150));
-  b.input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 900 } }) + '\nnull\n');
-  assert.match((await b.call('navigate', {})).content[0].text, /abab2222/);
+  await run(cf, 'Naitik to Kaya Work');
+  const s = server(cf, 'naitik');
+  t.after(s.stop);
+  await s.call('navigate', { tabId: 1 }); // bridge up
+  const dir = path.join(path.dirname(c.linksFile(cf.home)), 'locks', 'chrome');
+  const lock = await require('../broker').acquire('group-abab2222', { dir, owner: 'Abhi', task: 'test' });
+  let done = false;
+  const waiting = s.call('tabs_context_mcp', { createIfEmpty: true }).then((r) => (done = true) && r);
+  assert.equal((await s.call('navigate', { tabId: 1 })).isError, undefined, 'other calls do not wait');
+  await new Promise((r) => setTimeout(r, 300));
+  assert.equal(done, false);
+  lock.release();
+  assert.equal((await waiting).isError, undefined);
+});
+
+test('a cancelled call does not spoil the next one', async (t) => {
+  const cf = conf();
+  await run(cf, 'Naitik to Kaya Work');
+  const s = server(cf, 'naitik');
+  t.after(s.stop);
+  await s.call('navigate', {}); // bridge up, so the call is under way when it is cancelled
+  s.input.write(JSON.stringify({ jsonrpc: '2.0', id: 900, method: 'tools/call', params: { name: 'slow_call', arguments: {} } }) + '\n');
+  await new Promise((r) => setTimeout(r, 100));
+  s.input.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/cancelled', params: { requestId: 900 } }) + '\nnull\n');
+  assert.match((await s.call('navigate', {})).content[0].text, /abab2222/);
+  assert.match((await s.until((m) => m.id === 900)).result.content[0].text, /cancelled/);
 });
 
 test('disconnecting by name takes the exact name, not everything of that account', async () => {

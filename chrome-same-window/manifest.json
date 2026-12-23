@@ -1,0 +1,10 @@
+{
+  "manifest_version": 3,
+  "name": "Claude tabs in the same window",
+  "version": "1.0.0",
+  "description": "Claude in Chrome opens its tab group in a new window. This moves the group into the window you already have open. It cannot read pages or addresses.",
+  "minimum_chrome_version": "116",
+  "permissions": ["tabGroups", "storage"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "Move Claude's tabs into this window" }
+}
