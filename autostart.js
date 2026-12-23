@@ -219,6 +219,16 @@ function windowEnd(plan, tried, now = Date.now()) {
   return Number.isFinite(guess) && guess > now ? guess : NaN;
 }
 
+/**
+ * The usage an editor knows, kept for the background runner (agentPlans), which may have only an old copy and may
+ * not ask for itself. Returns all plans; unchanged when the kept one is as new.
+ */
+function sharePlan(plans, key, plan) {
+  const all = plans || {};
+  if (!plan || !plan.fetchedAt || (all[key] && (all[key].fetchedAt || 0) >= plan.fetchedAt)) return all;
+  return { ...all, [key]: { session: plan.session || null, weekly: plan.weekly || null, fetchedAt: plan.fetchedAt } };
+}
+
 /** The weekly limit is used up, so a message would only fail. */
 function weeklyFull(plan, now = Date.now()) {
   const w = plan && plan.weekly;
@@ -278,4 +288,4 @@ function addSend(log, key, at, now = at) {
   return out;
 }
 
-module.exports = { addSend, answerError, roll, windowEnd, weeklyFull, RETRY_AFTER_FAIL_MS, RETRY_TRANSIENT_MS, PENDING_MS, claim, CONFIRM_DELAYS_MS, FIRE_DELAY_MS, normalize, SAME_WINDOW_MS, GRACE_MS, CATCH_UP_MS, MAX_AHEAD_MS, FIVE_H, messageArgs, add, join, fill, decline, remove, due, missed, late, pickDue, reflow, next, skipReason };
+module.exports = { sharePlan, addSend, answerError, roll, windowEnd, weeklyFull, RETRY_AFTER_FAIL_MS, RETRY_TRANSIENT_MS, PENDING_MS, claim, CONFIRM_DELAYS_MS, FIRE_DELAY_MS, normalize, SAME_WINDOW_MS, GRACE_MS, CATCH_UP_MS, MAX_AHEAD_MS, FIVE_H, messageArgs, add, join, fill, decline, remove, due, missed, late, pickDue, reflow, next, skipReason };

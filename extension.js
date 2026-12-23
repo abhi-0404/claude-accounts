@@ -661,6 +661,9 @@ async function runAutoStarts() {
   post();
 }
 
+/** Why an entry was dropped, for the background runner: without it, it would queue the same one again. */
+const tellAgent = (k) => changeShared('agentPlans', (cur) => autostart.sharePlan(cur, k, planCache.get(k)));
+
 /**
  * The tiny message: the cheapest model, no chat saved. Skipped when a window is already running.
  * Resolves to the time it was sent, or 0 when nothing was sent. late: due while the PC slept, sent on wake.
@@ -672,6 +675,7 @@ function sendAutoStart(item, late = false) {
   if (why) {
     vscode.window.setStatusBarMessage(`$(clock) Auto-start skipped for ${account.label}: ${why}.`, 8000);
     log.info(`auto-start skipped for ${account.label}: ${why}`);
+    tellAgent(item.key);
     return Promise.resolve(0);
   }
   const env = { ...process.env };
@@ -691,6 +695,7 @@ function sendAutoStart(item, late = false) {
     const busy = autostart.skipReason(planCache.get(item.key), signedIn(account), Date.now(), triedAuto()[item.key]); // again: this may have waited
     if (busy) {
       log.info(`auto-start skipped for ${account.label}: ${busy}`);
+      tellAgent(item.key);
       return resolve(0);
     }
     const before = lib.loginState(account.configDir);
