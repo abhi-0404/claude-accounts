@@ -103,8 +103,8 @@ test('an account gets exactly its linked browsers, and each call goes to the one
   assert.deepEqual(tools.map((x) => x.name), ['browser_links', 'navigate', 'browser_batch']);
   assert.deepEqual(tools[1].inputSchema.properties.browser.enum, ['Kaya Work', 'Abhi']);
   assert.deepEqual(tools[1].inputSchema.required, ['browser']);
-  assert.equal((await s.call('navigate', { url: 'u', browser: 'Kaya Work' })).content[0].text, 'navigate on abab2222 {"url":"u"}');
-  assert.equal((await s.call('navigate', { url: 'v', browser: 'abhi' })).content[0].text, 'navigate on bbbb3333 {"url":"v"}');
+  assert.match((await s.call('navigate', { url: 'u', browser: 'Kaya Work' })).content.at(-1).text, /^navigate on abab2222 \{"url":"u","tabId":\d+\}$/);
+  assert.match((await s.call('navigate', { url: 'v', browser: 'abhi' })).content.at(-1).text, /^navigate on bbbb3333 \{"url":"v","tabId":\d+\}$/);
   assert.match((await s.call('navigate', { url: 'v' })).content[0].text, /Say which browser/);
   assert.match((await s.call('navigate', { browser: 'Kaya' })).content[0].text, /not linked to Naitik/);
 });
@@ -419,4 +419,105 @@ test('a kept tool list with broken entries is cleaned, and one with none left co
   assert.deepEqual(c.readTools(cf.home).map((x) => x.name), ['navigate']);
   fs.writeFileSync(file, JSON.stringify({ tools: [null, { name: '' }] }));
   assert.equal(c.readTools(cf.home), null);
+});
+
+/** Chats of one account in several projects, on one browser that behaves like Chrome's tab group. */
+async function projects(t, ...names) {
+  const cf = conf();
+  await run(cf, 'Naitik to Kaya Work');
+  process.env.FAKE_GROUP = path.join(cf.home, 'group.json');
+  t.after(() => delete process.env.FAKE_GROUP);
+  const chats = names.map((project) => server(cf, 'naitik', { project }));
+  for (const s of chats) t.after(s.stop);
+  const group = () => JSON.parse(fs.readFileSync(process.env.FAKE_GROUP, 'utf8'));
+  return { cf, chats, group, drop: () => fs.writeFileSync(process.env.FAKE_GROUP, JSON.stringify({ ...group(), tabs: [] })) };
+}
+const said = (r) => r.content.map((x) => x.text).join('\n');
+const madeTab = (r) => Number((said(r).match(/(?:Tab ID:|tabId) (\d+)/) || [])[1]);
+
+test('projects of one account start together with no tab group: each gets its own tab in one group', async (t) => {
+  const { chats, group } = await projects(t, 'shop', 'blog', 'api');
+  const made = await Promise.all(chats.map((s) => s.call('tabs_create_mcp')));
+  const tabs = made.map(madeTab);
+  assert.equal(new Set(tabs).size, 3, made.map(said).join());
+  await Promise.all(chats.map((s, i) => s.call('navigate', { tabId: tabs[i], url: `https://p${i}.test` })));
+  assert.equal(group().tabs.length, 4, 'one group: its first tab and one tab per project');
+  for (const [i, tab] of tabs.entries()) assert.equal(group().tabs.find((x) => x.id === tab).url, `https://p${i}.test`);
+  assert.match(said(await chats[1].call('navigate', { tabId: tabs[0], url: 'https://x.test' })), /in use by another chat \(Naitik, project shop\)/);
+});
+
+test('opening a page without a tab id never lands on the page of another project', async (t) => {
+  const { chats, group } = await projects(t, 'shop', 'blog');
+  const r = await Promise.all(chats.map((s, i) => s.call('navigate', { url: `https://p${i}.test` })));
+  const tabs = r.map(madeTab);
+  assert.notEqual(tabs[0], tabs[1]);
+  for (const [i, tab] of tabs.entries()) assert.equal(group().tabs.find((x) => x.id === tab).url, `https://p${i}.test`);
+  for (const [name, args] of [['navigate', { url: 'back' }], ['browser_batch', { actions: [{ name: 'navigate', input: { url: 'https://x.test' } }] }]]) assert.match(said(await chats[0].call(name, args)), /Nothing was done: pass the tabId/);
+  assert.equal(group().tabs[0].url, '', 'the first tab, shared by all, was not touched');
+});
+
+test('the tab that holds the group is not closed while other tabs are open, also inside a batch', async (t) => {
+  const { chats: [a, b], group } = await projects(t, 'shop', 'blog');
+  const tab = madeTab(await a.call('tabs_create_mcp'));
+  const first = group().tabs[0].id;
+  const kept = await b.call('tabs_close_mcp', { tabId: first });
+  assert.equal(kept.isError, false);
+  assert.match(said(kept), /stays open: it holds the tab group/);
+  assert.match(said(await b.call('browser_batch', { actions: [{ name: 'tabs_close_mcp', input: { tabId: first } }] })), /Nothing was done/);
+  const close = { name: 'tabs_close_mcp', input: { tabId: first } };
+  assert.match(said(await b.call('browser_batch', { actions: [close, close] })), /Nothing was done/, 'named twice is still one tab');
+  assert.equal((await a.call('navigate', { tabId: tab, url: 'https://a.test' })).isError, undefined);
+  await a.call('tabs_close_mcp', { tabId: tab });
+  await b.call('tabs_close_mcp', { tabId: first });
+  assert.equal(group().tabs.length, 0, 'the last tab may be closed');
+});
+
+test('when the group goes away, every project gets its page back in a new tab of one new group', async (t) => {
+  const { chats, group, drop } = await projects(t, 'shop', 'blog');
+  const tabs = (await Promise.all(chats.map((s, i) => s.call('navigate', { url: `https://p${i}.test` })))).map(madeTab);
+  drop();
+  const r = await Promise.all(chats.map((s, i) => s.call('get_page_text', { tabId: tabs[i] })));
+  const now = r.map((x) => Number(said(x).match(/Your tab is now (\d+)/)[1]));
+  for (const [i, x] of r.entries()) {
+    assert.equal(x.isError, true, 'the step was not done, and says so');
+    assert.match(said(x), new RegExp(`with https://p${i}\\.test open again`));
+    assert.match(said(await chats[i].call('get_page_text', { tabId: now[i] })), new RegExp(`at https://p${i}\\.test`));
+  }
+  assert.equal(group().tabs.length, 3);
+  drop();
+  const go = await chats[0].call('navigate', { tabId: now[0], url: 'https://next.test' });
+  assert.notEqual(go.isError, true, 'going to an address is simply done in the new tab');
+  assert.match(said(go), /Use tabId \d+ from now on/);
+  assert.match(said(await chats[0].call('get_page_text', { tabId: 9999 })), /is not in Claude's tab group/, 'a tab this chat did not make is not reopened');
+});
+
+test('a batch cut off by a lost group keeps its answer and does not say to repeat it', async (t) => {
+  const { chats: [a] } = await projects(t, 'shop');
+  const tab = madeTab(await a.call('navigate', { url: 'https://a.test' }));
+  await a.call('browser_batch', { actions: [{ name: 'navigate', input: { tabId: tab, url: 'https://pay.test' } }] });
+  const r = await a.call('browser_batch', { actions: [{ name: 'click', input: { tabId: tab } }, { name: 'lose', input: {} }, { name: 'screenshot', input: { tabId: tab } }] });
+  assert.equal(r.isError, true);
+  assert.match(said(r), /click done/);
+  assert.match(said(r), /may have been done: check before you repeat/);
+  assert.doesNotMatch(said(r), /do it again/);
+  assert.match(said(r), /with https:\/\/pay\.test open again/, 'the address of the last batch, not an older one');
+});
+
+test('calls at once on one lost tab share one new tab, and the old id keeps leading there', async (t) => {
+  const { chats: [a], group, drop } = await projects(t, 'shop');
+  const tab = madeTab(await a.call('navigate', { url: 'https://a.test' }));
+  drop();
+  const r = await Promise.all([1, 2, 3].map(() => a.call('get_page_text', { tabId: tab })));
+  const now = r.map((x) => said(x).match(/Your tab is now (\d+)/)[1]);
+  assert.equal(new Set(now).size, 1);
+  assert.equal(group().tabs.length, 2);
+  assert.match(said(await a.call('get_page_text', { tabId: tab })), new RegExp(`Your tab is now ${now[0]}`));
+});
+
+test('a tab the user closed is not opened again while the group is still there', async (t) => {
+  const { chats: [a], group } = await projects(t, 'shop');
+  const tab = madeTab(await a.call('navigate', { url: 'https://a.test' }));
+  fs.writeFileSync(process.env.FAKE_GROUP, JSON.stringify({ ...group(), tabs: group().tabs.filter((x) => x.id !== tab) }));
+  assert.match(said(await a.call('get_page_text', { tabId: tab })), /was closed, maybe by the user/);
+  assert.equal(group().tabs.length, 1);
 });

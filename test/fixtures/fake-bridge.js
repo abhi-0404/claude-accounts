@@ -4,6 +4,52 @@ if (!process.env.FAKE_BROWSERS) return;
 const fs = require('fs');
 const mine = JSON.parse(process.env.FAKE_BROWSERS)[require('path').basename(process.env.CLAUDE_CONFIG_DIR || '')] || [];
 if (process.env.FAKE_SPAWNS) fs.appendFileSync(process.env.FAKE_SPAWNS, require('path').basename(process.env.CLAUDE_CONFIG_DIR) + '\n');
+// FAKE_GROUP: a file with the one tab group every bridge sees, as in Chrome: when its first tab closes, the group is gone.
+const NO_GROUP = 'No MCP tab group exists. Use tabs_context_mcp with createIfEmpty: true first to create a group.';
+function group(name, args) {
+  const lock = process.env.FAKE_GROUP + '.lock';
+  for (;;) {
+    try {
+      fs.mkdirSync(lock);
+      break;
+    } catch {
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 5);
+    }
+  }
+  try {
+    const g = fs.existsSync(process.env.FAKE_GROUP) ? JSON.parse(fs.readFileSync(process.env.FAKE_GROUP, 'utf8')) : { next: 1, tabs: [] };
+    const list = () => JSON.stringify({ availableTabs: g.tabs.map((x) => ({ tabId: x.id, url: x.url })) });
+    const add = () => g.tabs.push({ id: g.next, url: '' }) && g.next++;
+    const answer = () => {
+      if (name === 'tabs_context_mcp') {
+        if (!g.tabs.length && !args.createIfEmpty) return text('No MCP tab groups found.');
+        if (!g.tabs.length) add();
+        return text(list());
+      }
+      if (name === 'tabs_create_mcp') return g.tabs.length ? text(`Created new tab. Tab ID: ${add()}`) : { ...text(NO_GROUP), isError: true };
+      if (name === 'browser_batch') {
+        const done = [];
+        for (const a of args.actions) {
+          if (a.name === 'lose') g.tabs = [];
+          else if (!g.tabs.some((x) => x.id === Number(a.input.tabId))) return { ...text([...done, `Tab ${a.input.tabId} is not in Claude's tab group for this session.`].join('\n')), isError: true };
+          else if (a.name === 'navigate') g.tabs.find((x) => x.id === Number(a.input.tabId)).url = a.input.url;
+          done.push(`${a.name} done`);
+        }
+        return text(done.join('\n'));
+      }
+      const tab = args.tabId === undefined ? g.tabs[0] : g.tabs.find((x) => x.id === Number(args.tabId)); // like Chrome: the first one by default
+      if (!tab) return { ...text(`Tab ${args.tabId} is not in Claude's tab group for this session.`), isError: true };
+      if (name === 'tabs_close_mcp') g.tabs = tab === g.tabs[0] ? [] : g.tabs.filter((x) => x !== tab);
+      if (name === 'navigate') tab.url = args.url;
+      return text(`${name} on tab ${tab.id} at ${tab.url}`);
+    };
+    const r = answer();
+    fs.writeFileSync(process.env.FAKE_GROUP, JSON.stringify(g));
+    return r;
+  } finally {
+    fs.rmdirSync(lock);
+  }
+}
 let selected = null;
 let used = false;
 let made = 0;
@@ -35,7 +81,8 @@ process.stdin.on('data', (d) => {
     else if (m.params.name === 'select_browser') {
       selected = m.params.arguments.deviceId;
       reply(text('ok'));
-    } else if (m.params.name === 'tabs_context_mcp') reply(text('{"tabId": 7}'));
+    } else if (process.env.FAKE_GROUP) reply(group(m.params.name, m.params.arguments));
+    else if (m.params.name === 'tabs_context_mcp') reply(text('{"tabId": 7}'));
     else if (m.params.name === 'tabs_create_mcp') reply(text(`Created new tab. Tab ID: ${process.pid}${++made}\n\nTab Context:\n- Available tabs:\n  tabId 7: "x"`));
     else if (m.params.name === 'browser_batch' && process.env.FAKE_BATCH) reply(text('Created new tab. Tab ID: 555'));
     else if (m.params.name === 'slow_call') {
