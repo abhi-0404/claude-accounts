@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.27.0
+
+- Several chats, also of different accounts, can use one linked Chrome browser at the same time. Before, they waited for each other. Each chat works in its own tab: a tab another chat uses is refused at once, with the advice to open a new one, and is free again when it is closed, when that chat ends, or after 10 minutes without use. Chats that were already open keep the old behaviour until they are started again.
+- Claude's tabs can open in the Chrome window you already have open, not in a separate new one. Press **Open Claude Tabs in the Same Chrome Window** in the Browsers view and pick the Chrome profile. A short guide opens there: Chrome wants the helper to be added by hand, once per profile.
+
 ## 0.26.0
 
 - The Session meter shows the time left next to its reset time, like the Week meter: "resets 23:00" with a "10 min left" or "3h 20m left" pill that counts down on its own and hides when the session has reset.

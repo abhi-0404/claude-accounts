@@ -1,0 +1,34 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Claude tabs in the same window</title>
+<style>
+  :root { color-scheme: light dark; }
+  body { font: 16px/1.5 system-ui, sans-serif; max-width: 640px; margin: 48px auto; padding: 0 20px; }
+  li { margin: 18px 0; }
+  .row { display: flex; gap: 8px; margin-top: 6px; }
+  input { flex: 1; min-width: 0; font: 14px ui-monospace, Consolas, monospace; padding: 8px; }
+  button { font: inherit; padding: 6px 14px; cursor: pointer; }
+</style>
+<h1>Claude tabs in the same window</h1>
+<p>Needed once in this Chrome profile. Chrome does not need a restart.</p>
+<ol>
+  <li>Copy this address, paste it in a new tab and press Enter.
+    <div class="row"><input readonly aria-label="Address" value="chrome://extensions"><button>Copy</button></div></li>
+  <li>Turn on <b>Developer mode</b> (top right).</li>
+  <li>Click <b>Load unpacked</b>, paste this folder and click <b>Select Folder</b>.
+    <div class="row"><input readonly aria-label="Folder" id="folder"><button>Copy</button></div></li>
+</ol>
+<p>Done. From now on Claude opens its tabs in the window you have open. If its tabs are already in another window, click the new icon in Chrome's toolbar to bring them here.</p>
+<script>
+  // This page lies in the helper's folder.
+  document.getElementById('folder').value = decodeURIComponent(location.pathname).replace(/^\/|\/[^/]*$/g, '').replace(/\//g, '\\');
+  for (const b of document.querySelectorAll('button')) {
+    b.onclick = () => {
+      b.previousElementSibling.select();
+      document.execCommand('copy');
+      b.textContent = 'Copied';
+    };
+  }
+</script>
+</html>

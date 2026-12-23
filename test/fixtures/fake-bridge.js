@@ -6,6 +6,7 @@ const mine = JSON.parse(process.env.FAKE_BROWSERS)[require('path').basename(proc
 if (process.env.FAKE_SPAWNS) fs.appendFileSync(process.env.FAKE_SPAWNS, require('path').basename(process.env.CLAUDE_CONFIG_DIR) + '\n');
 let selected = null;
 let used = false;
+let made = 0;
 let buf = '';
 const send = (m) => process.stdout.write(JSON.stringify(m) + '\n');
 const text = (t) => ({ content: [{ type: 'text', text: t }] });
@@ -35,7 +36,16 @@ process.stdin.on('data', (d) => {
       selected = m.params.arguments.deviceId;
       reply(text('ok'));
     } else if (m.params.name === 'tabs_context_mcp') reply(text('{"tabId": 7}'));
-    else if (m.params.name === 'slow_call') setTimeout(() => reply(text('slow done')), 400); // like a call that renews the login first
+    else if (m.params.name === 'tabs_create_mcp') reply(text(`Created new tab. Tab ID: ${process.pid}${++made}\n\nTab Context:\n- Available tabs:\n  tabId 7: "x"`));
+    else if (m.params.name === 'browser_batch' && process.env.FAKE_BATCH) reply(text('Created new tab. Tab ID: 555'));
+    else if (m.params.name === 'slow_call') {
+      // like a call that renews the login first
+      const from = Date.now();
+      setTimeout(() => {
+        if (process.env.FAKE_SLOW) fs.appendFileSync(process.env.FAKE_SLOW, `${from} ${Date.now()}\n`);
+        reply(text('slow done'));
+      }, Number(process.env.FAKE_SLOW_MS) || 400);
+    }
     else {
       used = true;
       reply(text(`${m.params.name} on ${selected} ${JSON.stringify(m.params.arguments)}`));

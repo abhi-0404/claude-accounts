@@ -1,5 +1,16 @@
 # Handoff
 
+## 2026-12-23: 0.27.0, many chats in one browser, tabs in the same window
+
+- chrome-link.js: the lock per browser is gone. Tabs are claimed per chat in `<data>/chrome-tabs.json` (claim, unclaim, tabUsers; 10 minutes, or until the chat's process ends). Tests: test/chrome-link.test.js. Making the tab group takes a short turn per browser (groupTurn, 10 s at most), so two chats never make two groups.
+- Running chats keep the old server, and its lock among themselves, until they are started again. No reload is forced.
+- chrome-same-window/: a small Chrome helper (Manifest V3, only tabGroups and storage). Claude's extension always makes its "Claude (MCP)" group with chrome.windows.create and has no setting for it; the helper moves a new group into the window used last. The toolbar button moves an existing group into the current window. It is in the .vsix, copied to `<data>/chrome-same-window` at start (chrome-helper.js).
+- Add the helper once per Chrome profile: the button in the Browsers view (browsers.js sameWindow) opens guide.html in that profile (Chrome refuses chrome:// pages from other programs); then Developer mode on, Load unpacked, paste the folder. Chrome does not need a restart.
+- Checked in a headless Chromium: the group keeps its id, later tabs open in the same window, a group the user placed stays, other groups are not touched. Also checked there with a copy of Claude's real extension (1.0.121): one window with the helper, two without. Left: add it in the real Chrome and look. Reviewed; the findings are fixed.
+- All 9 accounts linked to the Abhishek browser used the real Chrome together through the installed copy: 9 own tabs, about 2.5 s per page, 12 s in all. Krishna, Sam and Shikha are not linked.
+- Installed in VS Code and Kiro, and copied to `<data>/bin/chrome-link.js`, so new chats use it without a reload. Merged to main via PR.
+- Page scripts and screenshots timed out in the real Chrome while the PC was at 100% CPU with 0.7 GB free, also with one chat on the old version.
+
 ## 2026-12-22: 0.26.0, time left on the Session meter
 
 - media/panel.js: meter() shows the left-pill for session too. leftText(iso, fine) gives "3h 20m left" / "10 min left" for the session (data-fine="1" so tick() keeps the fine form); the week is unchanged.
